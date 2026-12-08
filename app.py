@@ -532,7 +532,7 @@ JOB_TTL_SECONDS = 24 * 60 * 60
 JOB_ID = re.compile(r"[0-9a-f]{32}")
 # Editing state that is written to disk so a reload of the page can restore it.
 SAVED_FIELDS = ("split", "end", "follow_end", "drawing_scope", "trail_style", "shaft_start",
-                "shaft_points", "style_changed", "shaft_changed")
+                "shaft_points", "style_changed", "shaft_changed", "tracking_seconds")
 
 
 def remove_old_jobs(keep: str | None = None) -> None:
@@ -839,7 +839,7 @@ def mobile_upload(*, compress: bool = False) -> MobileUpload | None:
     return MobileUpload(state) if complete and not state.get("error") else None
 
 
-def normalize_mobile(source: Path, output: Path) -> VideoInfo:
+def normalize_mobile(source: Path, output: Path, tick=None) -> VideoInfo:
     # Preserve the detail available to the high-resolution and shaft-crop detection passes.
     scale = (f"scale=w='min({MOBILE_MAX_SIDE},iw)':h='min({MOBILE_MAX_SIDE},ih)':"
              "force_original_aspect_ratio=decrease:"
@@ -849,7 +849,7 @@ def normalize_mobile(source: Path, output: Path) -> VideoInfo:
         "-t", str(MOBILE_MAX_SECONDS + 1), "-filter_threads", "2", "-vf", scale,
         "-c:v", "libx264", "-threads:v", "2", "-preset", "veryfast", "-crf", "16",
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", str(output),
-    ])
+    ], tick)
     return inspect_mobile_video(output, MOBILE_MAX_SIDE)
 
 
@@ -877,6 +877,7 @@ def start_job(upload, image_size: int, *, compressed: bool = False):
     input_path = root / ("original" + (suffix if re.fullmatch(r"\.[a-z0-9]{1,8}", suffix) else ".mp4"))
     source = root / "normalized.mp4"
     try:
+        started = time.monotonic()
         mobile = isinstance(upload, MobileUpload)
         with input_path.open("wb") as file:
             if mobile:
@@ -885,16 +886,23 @@ def start_job(upload, image_size: int, *, compressed: bool = False):
             else:
                 with upload.getbuffer() as data:
                     file.write(data)
-        with st.spinner("動画を読み込んでいます…"):
-            try:
-                if compressed:
-                    info = inspect_mobile_video(input_path, COMPRESSED_MAX_SIDE)
-                    input_path.replace(source)
-                else:
-                    info = (normalize_mobile if mobile else normalize)(input_path, source)
-                    input_path.unlink()
-            except RuntimeError as error:
-                raise RuntimeError(f"動画は受信済みですが、読み込みに失敗しました。{error}") from error
+        loading = st.empty()
+        loading.info("動画を読み込んでいます…")
+        try:
+            if compressed:
+                info = inspect_mobile_video(input_path, COMPRESSED_MAX_SIDE)
+                input_path.replace(source)
+            else:
+                # Updating the message lets the cancel button stop the conversion.
+                info = (normalize_mobile if mobile else normalize)(
+                    input_path, source,
+                    lambda elapsed: loading.info(f"動画を読み込んでいます… {elapsed:.0f}秒"),
+                )
+                input_path.unlink()
+        except RuntimeError as error:
+            raise RuntimeError(f"動画は受信済みですが、読み込みに失敗しました。{error}") from error
+        finally:
+            loading.empty()
         with st.spinner("SwingTraceモデルを準備中です。初回は約40MBを取得します…"):
             detector = get_detector()
         progress = st.progress(0, text="クラブヘッドを追跡しています…")
@@ -915,6 +923,7 @@ def start_job(upload, image_size: int, *, compressed: bool = False):
         "detections": detections, "image_size": image_size,
         "split": None, "end": None, "export": None,
         "filename": f"{Path(upload.name).stem}_swingtrace.mp4",
+        "tracking_seconds": round(time.monotonic() - started, 1),
     }
 
 
@@ -1010,6 +1019,7 @@ with st.container():
     }[size], horizontal=True)
     st.caption("高速は処理が速い代わりに、小さく写ったヘッドを見落としやすくなります。"
                "ヘッドがぼける場合は、明るい場所で60 fpsで撮影すると検出しやすくなります。")
+    st.session_state.setdefault("drawing_scope", "follow")
     scope = st.radio(
         "軌道の描画範囲", ("stop", "follow"),
         format_func=lambda value: {
@@ -1034,7 +1044,7 @@ with st.container():
         st.info("自動追跡を中止しました。")
     if st.button("自動追跡する", disabled=not upload_ready, type="primary"):
         st.button("中止", key="cancel_tracking", on_click=cancel_tracking,
-                  help="動画の読み込み中は、読み込みが終わった時点で止まります。")
+                  help="動画の読み込み中・自動追跡中のどちらでも止められます。")
         try:
             new_job = start_job(upload, image_size, compressed=compressed)
         except Exception as error:
@@ -1093,7 +1103,9 @@ preview_path = render_path if end >= 0 else path
 review_sample = preview_path[index] if current.source == "missing" else current
 st.divider()
 st.subheader("軌道のプレビュー")
-st.caption(f"{job['filename']} · {info.frames:,}コマ · {info.fps:g} fps")
+tracking_seconds = job.get("tracking_seconds")
+tracking_time = f" · 追跡時間 {tracking_seconds:.1f}秒" if tracking_seconds is not None else ""
+st.caption(f"{job['filename']} · {info.frames:,}コマ · {info.fps:g} fps{tracking_time}")
 direct = sum(sample.source == "head" for sample in path)
 estimated = sum(sample.source in ("shaft", "interpolated") for sample in path)
 missing = sum(sample.source == "missing" for sample in render_path[:end + 1])
@@ -1171,25 +1183,10 @@ if end >= 0:
         " ・ 最後の検出点" if include_follow else " ・ 隠れる直前の自動候補"
     )
     st.caption(f"描画終了　{end + 1:,}コマ目（{end / info.fps:.2f}秒）{end_label}")
-timing = st.columns(2)
-if timing[0].button("このコマで色を切り替える", disabled=index >= end, width="stretch"):
+if st.button("このコマで色を切り替える", disabled=index >= end, width="stretch"):
     job["split"] = index
     invalidate_export(job)
     st.rerun()
-if timing[1].button("色と終了を自動に戻す",
-                    disabled=job.get("split") is None and manual_end is None, width="stretch"):
-    job["split"] = None
-    job[end_key] = None
-    invalidate_export(job)
-    job["auto_export_pending"] = auto_export
-    st.rerun()
-seek_controls = st.columns(2)
-if split is not None:
-    seek_controls[0].button("色の切り替えを確認", on_click=move_to,
-                            args=(frame_key, split + 1), width="stretch")
-if end >= 0:
-    seek_controls[1].button("終了点を確認", on_click=move_to,
-                            args=(frame_key, end + 1), width="stretch")
 
 save_job(job)
 st.divider()

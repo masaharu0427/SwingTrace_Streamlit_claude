@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 import cv2
 import imageio_ffmpeg
@@ -64,12 +65,33 @@ def ffmpeg() -> list[str]:
     return [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y"]
 
 
-def run_ffmpeg(args: list[str]) -> None:
-    result = subprocess.run(ffmpeg() + args, capture_output=True, timeout=180,
-                            creationflags=WINDOWS_FLAGS)
-    if result.returncode:
-        details = result.stderr.decode(errors="replace").strip()
-        raise RuntimeError(f"動画を変換できませんでした。{details[-500:]}")
+def run_ffmpeg(args: list[str], tick=None) -> None:
+    """Run FFmpeg, calling tick(elapsed_seconds) while it works so the caller can stop it."""
+    started = time.monotonic()
+    with tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen(ffmpeg() + args, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=errors,
+                                   creationflags=WINDOWS_FLAGS)
+        try:
+            while True:
+                try:
+                    returncode = process.wait(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    elapsed = time.monotonic() - started
+                    if elapsed > 180:
+                        raise RuntimeError("動画の変換に時間がかかりすぎました。短い動画でお試しください。")
+                    if tick is not None:
+                        tick(elapsed)
+        finally:
+            # Also stops FFmpeg when the cancel button interrupts the script.
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        if returncode:
+            errors.seek(0)
+            details = errors.read().decode(errors="replace").strip()
+            raise RuntimeError(f"動画を変換できませんでした。{details[-500:]}")
 
 
 @contextmanager
@@ -83,7 +105,7 @@ def open_video(path: Path):
         capture.release()
 
 
-def normalize(source: Path, output: Path) -> VideoInfo:
+def normalize(source: Path, output: Path, tick=None) -> VideoInfo:
     scale = "scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
     run_ffmpeg([
         "-threads", "2", "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?",
@@ -91,7 +113,7 @@ def normalize(source: Path, output: Path) -> VideoInfo:
         "-fps_mode", "cfr", "-c:v", "libx264", "-threads:v", "2",
         "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-movflags", "+faststart", str(output),
-    ])
+    ], tick)
     with open_video(output) as capture:
         info = VideoInfo(capture.get(cv2.CAP_PROP_FPS), int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
                          int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)),
