@@ -3,17 +3,19 @@ from __future__ import annotations
 
 from base64 import b64decode, b64encode
 from hashlib import sha256
+import json
 from pathlib import Path
 import re
-from shutil import copyfileobj
+from shutil import copyfileobj, rmtree
 import tempfile
+import time
 from uuid import uuid4
 
 import cv2
 import streamlit as st
 import streamlit.components.v1 as components
 
-from tracking import Detector, estimate_path
+from tracking import Detection, Detector, estimate_path
 from trajectory import estimate_timing, render_trajectory
 from video_io import (
     DEFAULT_TRAIL_STYLE, MAX_FRAMES, MAX_SECONDS, SHAFT_EXTENSION, ShaftPlane, TrailStyle,
@@ -525,6 +527,196 @@ async function compressVideo(bytes) {
 """
 
 
+JOBS_ROOT = Path(tempfile.gettempdir()) / "swingtrace-jobs"
+JOB_TTL_SECONDS = 24 * 60 * 60
+JOB_ID = re.compile(r"[0-9a-f]{32}")
+# Editing state that is written to disk so a reload of the page can restore it.
+SAVED_FIELDS = ("split", "end", "follow_end", "drawing_scope", "trail_style", "shaft_start",
+                "shaft_points", "style_changed", "shaft_changed")
+
+
+def remove_old_jobs(keep: str | None = None) -> None:
+    if not JOBS_ROOT.is_dir():
+        return
+    limit = time.time() - JOB_TTL_SECONDS
+    for directory in JOBS_ROOT.iterdir():
+        try:
+            if directory.name != keep and directory.stat().st_mtime < limit:
+                rmtree(directory, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def save_detections(directory: Path, detections: list[Detection]) -> None:
+    rows = [[d.head, d.confidence, d.shaft_tip, d.heads, d.shafts] for d in detections]
+    (directory / "detections.json").write_text(json.dumps(rows), encoding="utf-8")
+
+
+def load_detections(directory: Path) -> list[Detection]:
+    def point(value):
+        return None if value is None else (int(value[0]), int(value[1]))
+
+    rows = json.loads((directory / "detections.json").read_text(encoding="utf-8"))
+    return [Detection(point(head), float(confidence), point(tip),
+                      tuple((point(p), float(score)) for p, score in heads),
+                      tuple(tuple(int(v) for v in box) for box in shafts))
+            for head, confidence, tip, heads, shafts in rows]
+
+
+def save_job(job) -> None:
+    """Write the editable state so an accidental reload does not lose it."""
+    state = {field: job.get(field) for field in SAVED_FIELDS}
+    state.update(
+        info=[job["info"].fps, job["info"].width, job["info"].height, job["info"].frames],
+        image_size=job["image_size"], filename=job["filename"],
+        corrections={str(i): p for i, p in job.get("corrections", {}).items()},
+        frame=st.session_state.get(f"frame_{job['id']}", 1),
+        shaft_enabled=bool(st.session_state.get(f"shaft_enabled_{job['id']}")),
+    )
+    text = json.dumps(state, ensure_ascii=False)
+    if text == job.get("saved_state"):
+        return
+    try:
+        partial = job["dir"] / "state.json.partial"
+        partial.write_text(text, encoding="utf-8")
+        partial.replace(job["dir"] / "state.json")
+    except OSError:
+        return
+    job["saved_state"] = text
+
+
+def restore_job(job_id: str):
+    directory = JOBS_ROOT / job_id
+    if not JOB_ID.fullmatch(job_id) or not (directory / "normalized.mp4").is_file():
+        return None
+    try:
+        state = json.loads((directory / "state.json").read_text(encoding="utf-8"))
+        detections = load_detections(directory)
+        fps, width, height, frames = state["info"]
+        info = VideoInfo(float(fps), int(width), int(height), int(frames))
+        if len(detections) != info.frames:
+            return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    export = directory / "swingtrace.mp4"
+    job = {
+        "id": job_id, "dir": directory, "source": directory / "normalized.mp4", "info": info,
+        "detections": detections, "image_size": int(state["image_size"]),
+        "filename": str(state["filename"]), "export": export if export.is_file() else None,
+        "corrections": {int(i): None if p is None else tuple(p)
+                        for i, p in state.get("corrections", {}).items()},
+    }
+    for field in SAVED_FIELDS:
+        value = state.get(field)
+        if value is not None:
+            job[field] = value
+    if "trail_style" in job:
+        job["trail_style"] = tuple(job["trail_style"])
+    if "shaft_points" in job:
+        job["shaft_points"] = tuple(tuple(p) for p in job["shaft_points"])
+    frame = state.get("frame", 1)
+    st.session_state[f"frame_{job_id}"] = frame if type(frame) is int and 1 <= frame <= info.frames else 1
+    st.session_state[f"shaft_enabled_{job_id}"] = bool(state.get("shaft_enabled"))
+    if job.get("drawing_scope") in ("stop", "follow"):
+        st.session_state["drawing_scope"] = job["drawing_scope"]
+    if "trail_style" in job:
+        st.session_state["trail_before"], st.session_state["trail_after"], \
+            st.session_state["trail_thickness"] = job["trail_style"]
+    job["saved_state"] = None
+    return job
+
+
+def discard_job(job) -> None:
+    rmtree(job["dir"], ignore_errors=True)
+    st.session_state.pop(f"frame_{job['id']}", None)
+    st.session_state.pop(f"shaft_enabled_{job['id']}", None)
+
+
+if "job" not in st.session_state and "job" in st.query_params:
+    restored = restore_job(st.query_params["job"])
+    if restored is None:
+        del st.query_params["job"]
+        st.info("前回の編集データは保存期間（24時間）を過ぎたか、サーバーの再起動で消えたため復元できませんでした。")
+    else:
+        st.session_state.job = restored
+        st.toast("編集中のデータを復元しました")
+
+share_video = st.components.v2.component(
+    "swingtrace_share_video",
+    html="""<div id="box" hidden><button id="share" type="button" disabled>写真アプリに保存（共有メニュー）</button>
+    <p id="note" role="status"></p></div>""",
+    css="""
+    #box[hidden] { display: none; }
+    #share { min-height: 44px; width: 100%; padding: 8px 12px; font: inherit; cursor: pointer;
+             color: #102821; background: #68e5bd; border: 1px solid #68e5bd; border-radius: 8px; }
+    #share:disabled { opacity: .5; cursor: default; }
+    #note { margin: 6px 0 0; font-size: 14px; color: #bfd2d4; }
+    """,
+    js=r"""
+    export default function ({parentElement, data}) {
+        const box = parentElement.querySelector("#box");
+        const button = parentElement.querySelector("#share");
+        const note = parentElement.querySelector("#note");
+        const name = (data && data.name) || "swingtrace.mp4";
+        const controller = new AbortController();
+        let file = null;
+        if (!navigator.share || !navigator.canShare) return;
+        box.hidden = false;
+        button.disabled = true;
+        note.textContent = "保存の準備をしています…";
+        const fallback = "うまくいかない場合は下の「軌道付きMP4を保存」を使ってください。";
+
+        async function videoSource() {
+            for (let i = 0; i < 50 && !controller.signal.aborted; i++) {
+                const videos = document.querySelectorAll('video[data-testid="stVideo"]');
+                const video = videos[videos.length - 1];
+                const src = video && (video.currentSrc || video.getAttribute("src"));
+                if (src) return src;
+                await new Promise(resolve => setTimeout(resolve, 200));
+            }
+            return null;
+        }
+
+        (async () => {
+            try {
+                const src = await videoSource();
+                if (!src) throw Error();
+                const response = await fetch(src, {signal: controller.signal});
+                if (!response.ok) throw Error();
+                file = new File([await response.blob()], name, {type: "video/mp4"});
+                if (!navigator.canShare({files: [file]})) {
+                    box.hidden = true;
+                    return;
+                }
+                button.disabled = false;
+                note.textContent = "共有メニューで「ビデオを保存」を選ぶと写真アプリに入ります。";
+            } catch (error) {
+                if (!controller.signal.aborted) note.textContent = "保存の準備ができませんでした。" + fallback;
+            }
+        })();
+
+        button.addEventListener("click", async () => {
+            if (!file) return;
+            try {
+                await navigator.share({files: [file]});
+            } catch (error) {
+                if (error.name !== "AbortError") note.textContent = "共有メニューを開けませんでした。" + fallback;
+            }
+        }, {signal: controller.signal});
+        return () => controller.abort();
+    }
+    """,
+)
+
+
+def cancel_tracking() -> None:
+    st.session_state["tracking_cancelled"] = True
+
+
+def cancel_export() -> None:
+    st.session_state["export_cancelled"] = True
+
+
 st.title("SwingTrace クラブヘッド追跡")
 st.caption("スイング動画を選択 → 自動追跡 → MP4を保存")
 
@@ -677,8 +869,10 @@ def inspect_mobile_video(path: Path, max_side: int) -> VideoInfo:
 
 
 def start_job(upload, image_size: int, *, compressed: bool = False):
-    job_dir = tempfile.TemporaryDirectory(prefix="swingtrace-")
-    root = Path(job_dir.name)
+    job_id = uuid4().hex
+    remove_old_jobs()
+    root = JOBS_ROOT / job_id
+    root.mkdir(parents=True)
     suffix = Path(upload.name).suffix.lower()
     input_path = root / ("original" + (suffix if re.fullmatch(r"\.[a-z0-9]{1,8}", suffix) else ".mp4"))
     source = root / "normalized.mp4"
@@ -711,11 +905,13 @@ def start_job(upload, image_size: int, *, compressed: bool = False):
             )
         finally:
             progress.empty()
-    except Exception:
-        job_dir.cleanup()
+        save_detections(root, detections)
+    except BaseException:
+        # Also runs when the analysis is stopped with the cancel button.
+        rmtree(root, ignore_errors=True)
         raise
     return {
-        "id": uuid4().hex, "temp": job_dir, "source": source, "info": info,
+        "id": job_id, "dir": root, "source": source, "info": info,
         "detections": detections, "image_size": image_size,
         "split": None, "end": None, "export": None,
         "filename": f"{Path(upload.name).stem}_swingtrace.mp4",
@@ -809,41 +1005,49 @@ with st.container():
             st.error(error)
         else:
             st.success(f"動画を受け取りました（{upload.size / (1024 * 1024):.1f} MB）。「自動追跡する」を押してください。")
-    image_size = st.radio("追跡モード", [896, 640, 480], format_func=lambda size: {
-        896: "高精度（未検出のコマを再解析）", 640: "標準", 480: "高速",
+    image_size = st.radio("追跡モード", [640, 480], format_func=lambda size: {
+        640: "標準", 480: "高速",
     }[size], horizontal=True)
-    st.caption("通常速度の動画は高精度モードで解析できます。ヘッドがぼける場合は、明るい場所で60 fpsで撮影すると確認しやすくなります。")
+    st.caption("高速は処理が速い代わりに、小さく写ったヘッドを見落としやすくなります。"
+               "ヘッドがぼける場合は、明るい場所で60 fpsで撮影すると検出しやすくなります。")
     scope = st.radio(
         "軌道の描画範囲", ("stop", "follow"),
         format_func=lambda value: {
             "stop": "体に隠れるまで",
-            "follow": "隠れた区間も補間してフォローまで",
+            "follow": "隠れた区間も補完してフォローまで",
         }[value], horizontal=True, key="drawing_scope",
     )
     with st.expander("軌道線の色と太さ"):
+        st.session_state.setdefault("trail_before", DEFAULT_TRAIL_STYLE.before)
+        st.session_state.setdefault("trail_after", DEFAULT_TRAIL_STYLE.after)
+        st.session_state.setdefault("trail_thickness", DEFAULT_TRAIL_STYLE.thickness)
         colors = st.columns(2)
-        before_color = colors[0].color_picker("切り替え前の色", DEFAULT_TRAIL_STYLE.before)
-        after_color = colors[1].color_picker("切り替え後の色", DEFAULT_TRAIL_STYLE.after)
-        thickness = st.slider("線の太さ（短辺1080px換算）", 1, 16, DEFAULT_TRAIL_STYLE.thickness,
+        before_color = colors[0].color_picker("切り替え前の色", key="trail_before")
+        after_color = colors[1].color_picker("切り替え後の色", key="trail_after")
+        thickness = st.slider("線の太さ（短辺1080px換算）", 1, 16, key="trail_thickness",
                               format="%d px")
     style = TrailStyle(before_color, after_color, thickness)
     style_key = (style.before, style.after, style.thickness)
     auto_export = st.checkbox("解析後に軌道付きMP4も自動で作成", value=True)
     loaded = st.session_state.get("job")
+    if st.session_state.pop("tracking_cancelled", False):
+        st.info("自動追跡を中止しました。")
     if st.button("自動追跡する", disabled=not upload_ready, type="primary"):
+        st.button("中止", key="cancel_tracking", on_click=cancel_tracking,
+                  help="動画の読み込み中は、読み込みが終わった時点で止まります。")
         try:
             new_job = start_job(upload, image_size, compressed=compressed)
         except Exception as error:
             st.error(f"自動追跡を開始または完了できませんでした。{error}")
         else:
             if loaded is not None:
-                loaded["temp"].cleanup()
-                st.session_state.pop(f"frame_{loaded['id']}", None)
-                st.session_state.pop(f"shaft_enabled_{loaded['id']}", None)
+                discard_job(loaded)
             new_job["auto_export_pending"] = auto_export
             new_job["drawing_scope"] = scope
             new_job["trail_style"] = style_key
             st.session_state.job = new_job
+            st.query_params["job"] = new_job["id"]
+            save_job(new_job)
 
 job = st.session_state.get("job")
 if job is None:
@@ -897,7 +1101,7 @@ auto_filled = sum(before.point is None and after.point is not None
                   for before, after in zip(path[:end + 1], render_path[:end + 1]))
 st.caption(f"ヘッド直接検出 {direct:,} · シャフト推定・補間 {estimated:,} · 曲線で補間 {auto_filled:,} · 未検出 {missing:,}")
 if not has_tracking:
-    hint = "高精度モードで再解析してください。" if job.get("image_size", 640) < 896 else ""
+    hint = "標準モードで再解析してください。" if job.get("image_size", 640) < 640 else ""
     st.warning(f"クラブヘッドの位置を特定できませんでした。{hint}")
 
 show_trail = st.checkbox("確認画像に軌道を表示", value=True, key="review_show_trail")
@@ -987,6 +1191,7 @@ if end >= 0:
     seek_controls[1].button("終了点を確認", on_click=move_to,
                             args=(frame_key, end + 1), width="stretch")
 
+save_job(job)
 st.divider()
 st.subheader("軌道付き動画")
 st.caption("描画範囲内の未検出区間は前後の動きから推定します。描画終了後も軌道を表示したまま再生します。")
@@ -996,8 +1201,11 @@ can_export = end >= 0 and any(p.point is not None for p in render_path[:end + 1]
 requested = st.button("軌道付きMP4を作成", type="primary", disabled=not can_export)
 auto_requested = can_export and job.pop("auto_export_pending", False)
 follow_requested = job.pop("follow_export_requested", False)
+if st.session_state.pop("export_cancelled", False):
+    st.info("MP4の作成を中止しました。")
 if can_export and (auto_requested or requested or follow_requested):
     target = job["source"].with_name("swingtrace.mp4")
+    st.button("MP4の作成を中止", key="cancel_export", on_click=cancel_export)
     progress = st.progress(0, text="軌道付き動画を書き出しています…")
     try:
         export_video(
@@ -1018,6 +1226,11 @@ if job.get("shaft_changed") and job["export"] is None:
     st.caption("シャフトプレーンの設定を保存動画に反映するには「軌道付きMP4を作成」を押してください。")
 if job["export"] is not None:
     st.video(str(job["export"]), format="video/mp4")
+    share_video(key=f"share_{job['id']}_{job['export'].stat().st_mtime_ns}",
+                data={"name": job["filename"]})
     with job["export"].open("rb") as finished:
         st.download_button("軌道付きMP4を保存", finished, file_name=job["filename"],
                            mime="video/mp4", on_click="ignore")
+    st.caption("iPhoneでは「軌道付きMP4を保存」でファイルアプリの「ダウンロード」にMP4で保存されます。"
+               "写真アプリに入れる場合は上の共有メニューのボタンを使うか、ファイルアプリでMP4を開いて共有から「ビデオを保存」を選んでください。")
+save_job(job)
