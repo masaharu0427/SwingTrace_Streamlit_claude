@@ -87,19 +87,19 @@ html, body,
     border-color: var(--golf-border) !important;
 }
 [data-testid="stSlider"] [role="slider"] { background-color: var(--golf-accent) !important; }
-html, [data-testid="stMain"] { scrollbar-width: auto; }
+html, [data-testid="stMain"] { scrollbar-width: thin; }
 html::-webkit-scrollbar:vertical,
-[data-testid="stMain"]::-webkit-scrollbar:vertical { width: 22px; }
+[data-testid="stMain"]::-webkit-scrollbar:vertical { width: 12px; }
 html::-webkit-scrollbar-track:vertical,
 [data-testid="stMain"]::-webkit-scrollbar-track:vertical { background: #101c21; }
 html::-webkit-scrollbar-thumb:vertical,
 [data-testid="stMain"]::-webkit-scrollbar-thumb:vertical {
     background: #48656c;
     border: 2px solid #101c21;
-    border-radius: 12px;
+    border-radius: 6px;
 }
 @media (pointer: coarse) {
-    [data-testid="stMainBlockContainer"] { padding-right: max(2.5rem, env(safe-area-inset-right)); }
+    [data-testid="stMainBlockContainer"] { padding-right: max(1.5rem, env(safe-area-inset-right)); }
 }
 </style>
 """, unsafe_allow_html=True)
@@ -115,20 +115,20 @@ mobile_scrollbar = st.components.v2.component(
         top: 4rem;
         bottom: max(8px, env(safe-area-inset-bottom));
         right: max(3px, env(safe-area-inset-right));
-        width: 28px;
+        width: 14px;
         z-index: 10;
         background: #172a30;
-        border-radius: 14px;
+        border-radius: 7px;
         touch-action: none;
         user-select: none;
     }
     #rail[hidden] { display: none; }
     #thumb {
         position: absolute;
-        left: 3px;
-        right: 3px;
+        left: 2px;
+        right: 2px;
         background: #66878e;
-        border-radius: 12px;
+        border-radius: 5px;
     }
     """,
     js=r"""
