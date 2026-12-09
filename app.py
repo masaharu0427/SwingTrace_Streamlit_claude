@@ -1249,17 +1249,14 @@ class SwingTracePage:
         self.track_area.refresh()
         self.mount_picker()
 
-    async def on_upload(self, e) -> None:
+    def on_upload(self, e) -> None:
         directory = UPLOADS_ROOT / uuid4().hex
         directory.mkdir(parents=True)
         target = directory / "video"
-
-        def save() -> int:
-            with target.open("wb") as output:
-                copyfileobj(e.content, output)
-            return target.stat().st_size
-
-        size = await run.io_bound(save)
+        # Copy right away: the uploaded file is closed when the upload request ends.
+        with target.open("wb") as output:
+            copyfileobj(e.content, output)
+        size = target.stat().st_size
         if size == 0:
             self.set_upload_error("動画が空です。端末に保存した動画を選び直してください。")
             return
