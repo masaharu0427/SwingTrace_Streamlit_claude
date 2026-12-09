@@ -1,19 +1,22 @@
-"""Standalone SwingTrace review and export app."""
+"""SwingTrace review and export app (NiceGUI version for Hugging Face Spaces)."""
 from __future__ import annotations
 
-from base64 import b64decode, b64encode
-from hashlib import sha256
+from base64 import b64encode
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
 from shutil import copyfileobj, rmtree
 import tempfile
+import threading
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import cv2
-import streamlit as st
-import streamlit.components.v1 as components
+from fastapi import Request
+from fastapi.responses import JSONResponse
+from nicegui import Client, app, run, ui
 
 from tracking import Detection, Detector, estimate_path
 from trajectory import estimate_timing, render_trajectory
@@ -22,519 +25,148 @@ from video_io import (
     VideoInfo, analyze, export_video, normalize, open_video, preview_jpeg, run_ffmpeg,
 )
 
-st.set_page_config(page_title="SwingTrace クラブヘッド追跡", page_icon="⛳", layout="wide")
-st.markdown("""
-<style>
-:root {
-    color-scheme: dark;
-    --golf-bg: #101c21;
-    --golf-panel: #172a30;
-    --golf-control: #223a42;
-    --golf-border: #41616a;
-    --golf-text: #eff7f6;
-    --golf-muted: #bfd2d4;
-    --golf-accent: #68e5bd;
-}
-/* Keep the dark surfaces even when Streamlit's Light theme is selected. */
-html, body,
-:is([data-testid="stApp"], [data-testid="stAppViewContainer"], [data-testid="stMain"],
-    [data-testid="stMainBlockContainer"], [data-testid="stHeader"]) {
-    background-color: var(--golf-bg) !important;
-    color: var(--golf-text) !important;
-}
-[data-testid="stMain"] :is(h1, h2, h3, h4, p, label, summary) {
-    color: var(--golf-text) !important;
-}
-:is([data-testid="stCaptionContainer"], [data-testid="stFileUploaderDropzoneInstructions"])
-    :is(p, small, span) {
-    color: var(--golf-muted) !important;
-}
-:is([data-testid="stFileUploaderDropzone"], [data-testid="stExpander"] details,
-    [data-testid="stExpander"] summary) {
-    background-color: var(--golf-panel) !important;
-    border-color: var(--golf-border) !important;
-    color: var(--golf-text) !important;
-}
-:is([data-testid="stHeader"], [data-testid="stFileUploaderDropzone"],
-    [data-testid="stExpander"] summary) svg {
-    color: var(--golf-muted) !important;
-}
-[data-testid="stMain"] button[kind], [data-testid="stHeader"] button {
-    background-color: var(--golf-control) !important;
-    border-color: var(--golf-border) !important;
-    color: var(--golf-text) !important;
-}
-[data-testid="stMain"] button[kind]:hover:not(:disabled) {
-    border-color: var(--golf-accent) !important;
-}
-[data-testid="stMain"] button[kind="primary"] {
-    background-color: var(--golf-accent) !important;
-    border-color: var(--golf-accent) !important;
-    color: #102821 !important;
-}
-[data-testid="stMain"] button[kind="primary"] :is(p, span) {
-    color: inherit !important;
-}
-[data-testid="stMain"] button[kind="primary"]:hover:not(:disabled) {
-    background-color: #8af0cf !important;
-}
-[data-testid="stMain"] button[kind]:disabled { opacity: .66; }
-[data-testid="stAlert"] [role="alert"],
-[data-testid="stAlert"] [data-baseweb="notification"] {
-    background-color: var(--golf-control) !important;
-}
-[data-testid="stColorPicker"] [data-baseweb="input"] {
-    border-color: var(--golf-border) !important;
-}
-[data-testid="stSlider"] [role="slider"] { background-color: var(--golf-accent) !important; }
-html, [data-testid="stMain"] { scrollbar-width: thin; }
-html::-webkit-scrollbar:vertical,
-[data-testid="stMain"]::-webkit-scrollbar:vertical { width: 12px; }
-html::-webkit-scrollbar-track:vertical,
-[data-testid="stMain"]::-webkit-scrollbar-track:vertical { background: #101c21; }
-html::-webkit-scrollbar-thumb:vertical,
-[data-testid="stMain"]::-webkit-scrollbar-thumb:vertical {
-    background: #48656c;
-    border: 2px solid #101c21;
-    border-radius: 6px;
-}
-@media (pointer: coarse) {
-    [data-testid="stMainBlockContainer"] { padding-right: max(1.5rem, env(safe-area-inset-right)); }
-}
-</style>
-""", unsafe_allow_html=True)
-
-mobile_scrollbar = st.components.v2.component(
-    "swingtrace_mobile_scrollbar",
-    html="""<div id="rail" role="scrollbar" aria-label="ページの縦スクロール"
-         aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100"
-         aria-valuenow="0" tabindex="0" hidden><div id="thumb"></div></div>""",
-    css="""
-    #rail {
-        position: fixed;
-        top: 4rem;
-        bottom: max(8px, env(safe-area-inset-bottom));
-        right: max(3px, env(safe-area-inset-right));
-        width: 14px;
-        z-index: 10;
-        background: #172a30;
-        border-radius: 7px;
-        touch-action: none;
-        user-select: none;
-    }
-    #rail[hidden] { display: none; }
-    #thumb {
-        position: absolute;
-        left: 2px;
-        right: 2px;
-        background: #66878e;
-        border-radius: 5px;
-    }
-    """,
-    js=r"""
-    export default function ({parentElement}) {
-        const rail = parentElement.querySelector("#rail");
-        const thumb = parentElement.querySelector("#thumb");
-        const main = document.querySelector('[data-testid="stMain"]');
-        const page = document.scrollingElement;
-        const touch = matchMedia("(pointer: coarse)");
-        const listeners = new AbortController();
-        const options = {signal: listeners.signal};
-        let scroller = main || page;
-        let maxScroll = 0;
-        let travel = 0;
-        let drag = null;
-
-        function sync() {
-            scroller = main && main.scrollHeight > main.clientHeight + 1 ? main : page;
-            maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-            rail.hidden = !touch.matches || maxScroll < 2;
-            if (rail.hidden) return;
-            const height = rail.clientHeight;
-            const thumbHeight = Math.min(height, Math.max(44, height * scroller.clientHeight / scroller.scrollHeight));
-            travel = height - thumbHeight;
-            const fraction = Math.max(0, Math.min(1, scroller.scrollTop / maxScroll));
-            thumb.style.height = thumbHeight + "px";
-            thumb.style.top = fraction * travel + "px";
-            rail.setAttribute("aria-valuenow", Math.round(fraction * 100));
-        }
-
-        function scrollAt(clientY) {
-            if (!travel) return;
-            const top = clientY - rail.getBoundingClientRect().top - drag.offset;
-            scroller.scrollTop = maxScroll * Math.max(0, Math.min(1, top / travel));
-            sync();
-        }
-
-        rail.addEventListener("pointerdown", event => {
-            if (event.button !== 0 || drag || !travel) return;
-            event.preventDefault();
-            const box = thumb.getBoundingClientRect();
-            const onThumb = event.clientY >= box.top && event.clientY <= box.bottom;
-            drag = {id: event.pointerId, offset: onThumb ? event.clientY - box.top : box.height / 2};
-            rail.setPointerCapture(event.pointerId);
-            if (!onThumb) scrollAt(event.clientY);
-        }, options);
-        rail.addEventListener("pointermove", event => {
-            if (drag?.id === event.pointerId) scrollAt(event.clientY);
-        }, options);
-        rail.addEventListener("lostpointercapture", event => {
-            if (drag?.id === event.pointerId) drag = null;
-        }, options);
-        rail.addEventListener("keydown", event => {
-            const steps = {
-                ArrowUp: -40, ArrowDown: 40, PageUp: -scroller.clientHeight,
-                PageDown: scroller.clientHeight, Home: -maxScroll, End: maxScroll
-            };
-            if (!Object.hasOwn(steps, event.key)) return;
-            event.preventDefault();
-            scroller.scrollTop += steps[event.key];
-            sync();
-        }, options);
-        document.addEventListener("scroll", sync, {...options, capture: true});
-        window.addEventListener("resize", sync, options);
-        touch.addEventListener("change", sync, options);
-        const observer = new ResizeObserver(sync);
-        observer.observe(main || page);
-        const content = document.querySelector('[data-testid="stMainBlockContainer"]');
-        if (content) observer.observe(content);
-        sync();
-        return () => {
-            observer.disconnect();
-            listeners.abort();
-            rail.hidden = true;
-        };
-    }
-    """,
-)
-mobile_scrollbar(key="mobile_page_scrollbar")
-
-# The component is embedded so deployment only needs this Python file for the editor.
-CLICK_FRAME_HTML = r'''<!doctype html>
-<html lang="ja">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>軌道のプレビュー</title>
-<style>
-  html, body { margin: 0; }
-  #frame { position: relative; margin: 0 auto; width: 100%; }
-  img { display: block; width: 100%; user-select: none; border-radius: 7px; }
-  #shaft-editor { position: absolute; inset: 0; overflow: hidden; pointer-events: none; touch-action: none; }
-  #shaft-editor svg { display: block; width: 100%; height: 100%; }
-  #shaft-line { stroke: white; stroke-width: 2; }
-  #shaft-hit { stroke: transparent; stroke-width: 26; pointer-events: stroke; }
-  #shaft-hit, .shaft-handle { touch-action: none; cursor: grab; }
-  .shaft-handle { position: absolute; width: 40px; height: 40px;
-                  transform: translate(-50%, -50%); pointer-events: auto; }
-  .shaft-handle::after { content: ""; position: absolute; inset: 12px; border-radius: 50%;
-                         border: 2px solid #163c30; background: #58d6ef; }
-  .shaft-handle[data-point="1"]::after { background: #e9f38a; }
-  #review-controls { position: absolute; inset: 6px 6px auto; box-sizing: border-box;
-                     color: #eff7f6; background: rgba(16, 28, 33, .92); border-radius: 7px;
-                     padding: 2px 6px 4px; font: 14px system-ui, sans-serif; }
-  #review-controls.bottom { inset: auto 6px 6px; }
-  #review-controls[hidden] { display: none; }
-  .review-row { display: flex; align-items: center; gap: 6px; }
-  .review-status { justify-content: space-between; min-height: 30px; padding-left: 4px; }
-  button { min-width: 44px; min-height: 38px; border: 1px solid #41616a;
-           border-radius: 5px; color: inherit; background: #223a42; font: inherit; cursor: pointer; }
-  button:disabled { opacity: .45; cursor: default; }
-  #move-controls { min-height: 30px; border: 0; background: transparent; }
-  #position { flex: 1; min-width: 0; margin: 0; height: 38px;
-              accent-color: #68e5bd; cursor: pointer; touch-action: none; }
-  @media (pointer: coarse) {
-    button, #position { min-height: 44px; }
-  }
-</style>
-<div id="frame">
-  <img id="photo" alt="スイング動画の確認コマ" draggable="false">
-  <div id="shaft-editor" hidden>
-    <svg aria-hidden="true"><line id="shaft-line"></line><line id="shaft-hit"></line></svg>
-    <span class="shaft-handle" data-point="0" title="ヘッド側の調整点"></span>
-    <span class="shaft-handle" data-point="1" title="グリップ側の調整点"></span>
-  </div>
-  <div id="review-controls" role="group" aria-label="コマの移動" hidden>
-    <div class="review-row review-status">
-      <span id="frame-number"></span>
-      <button id="move-controls" type="button" aria-label="操作バーを下へ移動">下へ</button>
-    </div>
-    <div class="review-row">
-      <button id="previous" type="button" aria-label="前のコマ">◀</button>
-      <input id="position" type="range" min="1" step="1" aria-label="コマ番号">
-      <button id="next" type="button" aria-label="次のコマ">▶</button>
-    </div>
-  </div>
-</div>
-<script>
-  const photo = document.getElementById("photo");
-  const frame = document.getElementById("frame");
-  const controls = document.getElementById("review-controls");
-  const position = document.getElementById("position");
-  const number = document.getElementById("frame-number");
-  const previous = document.getElementById("previous");
-  const next = document.getElementById("next");
-  const moveControls = document.getElementById("move-controls");
-  const shaftEditor = document.getElementById("shaft-editor");
-  const shaftLine = document.getElementById("shaft-line");
-  const shaftHit = document.getElementById("shaft-hit");
-  const shaftHandles = [...shaftEditor.querySelectorAll(".shaft-handle")];
-  let currentFrame = null;
-  let pendingSeek = null;
-  let shaftPoints = null;
-  let shaftExtension = null;
-  let shaftDrag = null;
-  let pendingShaft = null;
-  const send = (type, fields = {}) =>
-    window.parent.postMessage({ isStreamlitMessage: true, type, ...fields }, "*");
-  const sendValue = (value) =>
-    send("streamlit:setComponentValue", { dataType: "json", value });
-  const eventId = () => Date.now().toString(36) + Math.random().toString(36).slice(2);
-  const resize = () => send("streamlit:setFrameHeight", {
-    height: Math.ceil(frame.getBoundingClientRect().height) + 1
-  });
-  const clamp = (value, min = 0, max = 1) => Math.max(min, Math.min(max, value));
-  const percent = (value) => (value * 100) + "%";
-
-  function drawShaft() {
-    const [a, b] = shaftPoints;
-    for (const line of [shaftLine, shaftHit]) {
-      line.setAttribute("x1", percent(a[0]));
-      line.setAttribute("y1", percent(a[1]));
-      line.setAttribute("x2", percent(a[0] + (b[0] - a[0]) * shaftExtension));
-      line.setAttribute("y2", percent(a[1] + (b[1] - a[1]) * shaftExtension));
-    }
-    shaftHandles.forEach((handle, i) => {
-      handle.style.left = percent(shaftPoints[i][0]);
-      handle.style.top = percent(shaftPoints[i][1]);
-    });
-  }
-
-  function shaftPosition(event) {
-    const bounds = photo.getBoundingClientRect();
-    return [(event.clientX - bounds.left) / bounds.width,
-            (event.clientY - bounds.top) / bounds.height];
-  }
-
-  shaftEditor.addEventListener("pointerdown", (event) => {
-    const target = event.target;
-    if (event.button !== 0 || shaftDrag || pendingSeek || pendingShaft || !shaftPoints ||
-        (target !== shaftHit && !shaftHandles.includes(target))) return;
-    shaftDrag = { id: event.pointerId, frame: currentFrame, start: shaftPosition(event),
-                  point: target === shaftHit ? null : Number(target.dataset.point), original: shaftPoints };
-    target.setPointerCapture(event.pointerId);
-    event.preventDefault();
-  });
-  shaftEditor.addEventListener("pointermove", (event) => {
-    if (shaftDrag?.id !== event.pointerId) return;
-    const { original, point, start } = shaftDrag;
-    const delta = shaftPosition(event).map((value, i) => value - start[i]);
-    if (point === null) {
-      const limits = delta.map((value, i) => clamp(value, -Math.min(original[0][i], original[1][i]),
-                                                       1 - Math.max(original[0][i], original[1][i])));
-      shaftPoints = original.map(p => p.map((value, i) => value + limits[i]));
-    } else {
-      shaftPoints = original.map((p, j) => j === point ? p.map((value, i) => clamp(value + delta[i])) : p);
-    }
-    drawShaft();
-  });
-  shaftEditor.addEventListener("pointerup", (event) => {
-    if (shaftDrag?.id !== event.pointerId) return;
-    const { frame: editedFrame, original } = shaftDrag;
-    shaftDrag = null;
-    if (original.every((point, i) => point.every((value, j) => value === shaftPoints[i][j]))) return;
-    pendingShaft = eventId();
-    sendValue({ kind: "shaft", id: pendingShaft, frame: editedFrame, points: shaftPoints });
-  });
-  shaftEditor.addEventListener("lostpointercapture", (event) => {
-    if (shaftDrag?.id !== event.pointerId) return;
-    shaftPoints = shaftDrag.original;
-    shaftDrag = null;
-    drawShaft();
-  });
-  function updateControls() {
-    number.textContent = position.value + " / " + position.max + " コマ";
-    previous.disabled = Number(position.value) <= 1;
-    next.disabled = Number(position.value) >= Number(position.max);
-  }
-  function seek(target) {
-    if (currentFrame === null || shaftDrag || pendingShaft) return;
-    position.value = target;
-    updateControls();
-    if (pendingSeek === null && Number(position.value) === currentFrame) return;
-    pendingSeek = eventId();
-    sendValue({ kind: "seek", id: pendingSeek, frame: Number(position.value) });
-  }
-  position.addEventListener("input", updateControls);
-  position.addEventListener("change", () => seek(position.value));
-  previous.addEventListener("click", () => seek(Number(position.value) - 1));
-  next.addEventListener("click", () => seek(Number(position.value) + 1));
-  moveControls.addEventListener("click", () => {
-    const direction = controls.classList.toggle("bottom") ? "上へ" : "下へ";
-    moveControls.textContent = direction;
-    moveControls.setAttribute("aria-label", "操作バーを" + direction + "移動");
-  });
-
-  window.addEventListener("message", ({ source, data }) => {
-    if (source !== window.parent || data?.type !== "streamlit:render") return;
-    const args = data.args;
-    currentFrame = args.frame;
-    position.max = args.total_frames;
-    controls.hidden = args.total_frames < 2;
-    if (args.ack === pendingSeek) pendingSeek = null;
-    if (pendingSeek === null) position.value = currentFrame;
-    updateControls();
-    if (args.ack === pendingShaft) pendingShaft = null;
-    if (!args.shaft_points) {
-      shaftDrag = null;
-      pendingShaft = null;
-    }
-    if (!shaftDrag && !pendingShaft) shaftPoints = args.shaft_points;
-    shaftExtension = args.shaft_extension;
-    shaftEditor.hidden = !shaftPoints;
-    if (shaftPoints) drawShaft();
-    const url = "data:image/jpeg;base64," + args.image;
-    if (photo.getAttribute("src") !== url) {
-      frame.style.maxWidth = Math.round(Math.min(960, 720 * args.aspect)) + "px";
-      photo.style.aspectRatio = args.aspect;
-      photo.src = url;
-    }
-    resize();
-  });
-  photo.addEventListener("load", resize);
-  new ResizeObserver(resize).observe(frame);
-  send("streamlit:componentReady", { apiVersion: 1 });
-  resize();
-</script>
-</html>
-'''
-
-
-@st.cache_resource(show_spinner=False)
-def click_frame_assets(html: str) -> tempfile.TemporaryDirectory:
-    directory = tempfile.TemporaryDirectory(prefix="swingtrace-click-")
-    (Path(directory.name) / "index.html").write_text(html, encoding="utf-8")
-    return directory
-
-
-# Change the iframe URL when its HTML changes, including after a hot reload.
-review_version = sha256(CLICK_FRAME_HTML.encode("utf-8")).hexdigest()[:12]
-click_frame = components.declare_component(
-    f"swingtrace_click_frame_{review_version}", path=click_frame_assets(CLICK_FRAME_HTML).name
-)
 DEFAULT_SHAFT_POINTS = ((.70, .85), (.52, .52))
 MAX_UPLOAD_MB = 200
-MOBILE_CHUNK_BYTES = 256 * 1024
+CHUNK_BYTES = 1024 * 1024
 MOBILE_MAX_SECONDS = 60
 MOBILE_MAX_FPS = 60
 MOBILE_MAX_SIDE = 1920
 COMPRESSED_MAX_SIDE = 1280
 
-MOBILE_UPLOAD_HTML = r"""<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
-body{margin:0;font-family:Arial,'Yu Gothic',sans-serif;color:#eff7f6;color-scheme:dark}*{box-sizing:border-box}.box{padding:12px;background:#172a30;border:1px solid #41616a;border-radius:8px}button{font:inherit;padding:12px;border:1px solid #41616a;border-radius:6px;background:#223a42;color:#eff7f6;cursor:pointer;margin:4px 4px 4px 0}button:disabled{opacity:.45;cursor:default}#send{background:#68e5bd;color:#102821}#name{margin:10px 0;overflow-wrap:anywhere;font-weight:bold}#status{font-size:14px;line-height:1.6;white-space:pre-wrap}progress{width:100%;height:18px;accent-color:#68e5bd}small{display:block;margin:8px 0;color:#bfd2d4;line-height:1.6}
-</style><div class="box" id="root"><button id="choose">① ファイルから__MEDIA__を選ぶ</button><button id="gallery">__GALLERY__</button><input type="file" id="files" hidden><input type="file" id="videos" accept="__ACCEPT__" hidden><div id="name">__MEDIA__はまだ選ばれていません</div><button id="send" disabled>② __SEND_LABEL__</button><progress id="progress" value="0" max="100"></progress><div id="status" role="status">端末内に保存した__MEDIA__を選んでください（__LIMIT__MBまで）</div><small>__MEDIA__名が出たら「② __SEND_LABEL__」を押してください__AFTER_SEND__</small></div><script>
-const $=id=>document.getElementById(id);let file=null,busy=false,args={},pending=null,picker=false;
-__COMPRESS_JS__
-function post(type,extra={}){window.parent.postMessage({isStreamlitMessage:true,type,...extra},'*');}
-function height(){post('streamlit:setFrameHeight',{height:Math.ceil($('root').getBoundingClientRect().height)+8});}
-function status(t){$('status').textContent=t;height();}
-function controls(){for(const id of ['choose','gallery','files','videos'])$(id).disabled=busy;$('send').disabled=busy||!file;}
-for(const [button,input] of [['choose','files'],['gallery','videos']]){$(button).onclick=()=>{picker=true;$(input).value='';$(input).click();};$(input).onchange=()=>{picker=false;const f=$(input).files[0];if(!f)return;file=f;$('name').textContent=f.name+'（'+(f.size/1048576).toFixed(1)+' MB）';$('progress').value=0;if(!f.size||f.size>__LIMIT__*1048576){file=null;status('空の__MEDIA__、または__LIMIT__MBを超える__MEDIA__です。別の__MEDIA__を選んでください。');}else status('__MEDIA__を選択しました。「② __SEND_LABEL__」を押してください。');controls();height();};}
-window.addEventListener('focus',()=>{if(picker)setTimeout(()=>{if(picker){picker=false;status('__MEDIA__名がまだ返っていません。「① ファイルから__MEDIA__を選ぶ」で端末内の__MEDIA__を選んでください。');}},2000);});
-function send(value,expected){return new Promise((resolve,reject)=>{let attempts=0;const transmit=()=>{post('streamlit:setComponentValue',{dataType:'json',value});};const timer=setInterval(()=>{if(++attempts>=3){clearInterval(timer);pending=null;reject(Error('応答がありません。アプリを開き直してから、もう一度送信してください。'));}else{status('接続を確認して再送しています…');transmit();}},15000);pending={id:value.id,expected,resolve:()=>{clearInterval(timer);pending=null;resolve();},reject:e=>{clearInterval(timer);pending=null;reject(Error(e));}};transmit();});}
-function read(slice){return new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(String(r.result).split(',')[1]);r.onerror=()=>reject(Error('この__MEDIA__を端末から読み出せません。端末内へ保存した__MEDIA__で試してください。'));r.readAsDataURL(slice);});}
-$('send').onclick=async()=>{if(!file||busy)return;const id=Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);busy=true;controls();try{const chosen=__PREPARE_UPLOAD__;status('送信を開始しています…');await send({kind:'begin',id,name:chosen.name,size:chosen.size},0);let seq=0;for(let offset=0;offset<chosen.size;offset+=262144){const end=Math.min(chosen.size,offset+262144),data=await read(chosen.slice(offset,end));status('__MEDIA__を送信中… '+Math.floor(offset/chosen.size*100)+'%');await send({kind:'chunk',id,seq,data},seq+1);seq++;$('progress').value=Math.round(end/chosen.size*100);}status('受信完了__AFTER_SEND__');}catch(e){status(e.message);}finally{busy=false;controls();}};
-window.addEventListener('message',e=>{if(e.source!==window.parent||e.data.type!=='streamlit:render')return;args=e.data.args||{};if(pending&&args.transfer_id===pending.id){if(args.error)pending.reject(args.error);else if(args.next_seq>=pending.expected)pending.resolve();}if(!file&&args.complete){$('name').textContent='受信済み：'+args.name;$('progress').value=100;status('受信完了__AFTER_SEND__');}height();});
-new ResizeObserver(height).observe($('root'));post('streamlit:componentReady',{apiVersion:1});height();
-</script></html>"""
-
-COMPRESS_VIDEO_JS = r"""
-let prepared;
-
-async function prepareUpload(source) {
-    if (prepared?.source === source) return prepared.video;
-    status('端末で動画を縮小しています… 初回は変換機能を読み込みます。');
-    try {
-        const bytes = await source.arrayBuffer();
-        const output = await compressVideo(bytes);
-        if (output.byteLength >= source.size) {
-            throw Error('この動画は縮小しても容量が小さくなりませんでした。');
-        }
-        if (!output.byteLength || output.byteLength > __LIMIT__ * 1048576) {
-            throw Error('縮小版を送信できません。短い動画を選び直してください。');
-        }
-        const stem = source.name.replace(/\.[^.]+$/, '').slice(0, 240) || 'swing';
-        const video = new File([output], stem + '.mp4', {type: 'video/mp4'});
-        prepared = {source, video};
-        $('name').textContent = source.name + '（' + (source.size / 1048576).toFixed(1) +
-            ' MB → ' + (video.size / 1048576).toFixed(1) + ' MB）';
-        return video;
-    } catch (error) {
-        throw Error(error.message + ' 「通常（PCなど）」または「Android向け（分割送信）」も選べます。');
-    }
-}
-
-async function compressVideo(bytes) {
-    const workerCode = `
-        self.onmessage = async ({data: bytes}) => {
-            try {
-                const core = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/umd/ffmpeg-core';
-                importScripts(core + '.js');
-                const wasmURL = core + '.wasm';
-                const ffmpeg = await createFFmpegCore({
-                    mainScriptUrlOrBlob: core + '.js#' + btoa(JSON.stringify({wasmURL})),
-                });
-                ffmpeg.FS.writeFile('input', new Uint8Array(bytes), {canOwn: true});
-                const scale = "scale=w='min(__MAX_SIDE__,iw)':h='min(__MAX_SIDE__,ih)':" +
-                    "force_original_aspect_ratio=decrease:force_divisible_by=2," +
-                    "setsar=1,fps='min(source_fps,__MAX_FPS__)'";
-                ffmpeg.setProgress(({progress}) => postMessage({progress}));
-                const result = ffmpeg.exec('-loglevel', 'error', '-threads', '1', '-i', 'input',
-                    '-map', '0:v:0', '-map', '0:a:0?', '-filter_threads', '1', '-vf', scale,
-                    '-t', '__ENCODE_SECONDS__', '-c:v', 'libx264', '-threads:v', '1',
-                    '-preset', 'ultrafast', '-crf', '24', '-pix_fmt', 'yuv420p',
-                    '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', 'output.mp4');
-                if (result !== 0) throw Error('変換に失敗しました。');
-                const output = ffmpeg.FS.readFile('output.mp4');
-                postMessage({output}, [output.buffer]);
-            } catch {
-                postMessage({failed: true});
-            }
-        };
-    `;
-    const url = URL.createObjectURL(new Blob([workerCode], {type: 'text/javascript'}));
-    let worker, timeout;
-    try {
-        worker = new Worker(url);
-        return await new Promise((resolve, reject) => {
-            timeout = setTimeout(() => reject(Error('縮小に時間がかかっています。')), 180000);
-            worker.onerror = () => reject(Error('端末での縮小を開始できませんでした。'));
-            worker.onmessage = ({data}) => {
-                if (data.failed) reject(Error('端末で動画を縮小できませんでした。'));
-                else if (data.output) resolve(data.output);
-                else if (Number.isFinite(data.progress)) {
-                    const percent = Math.round(Math.max(0, Math.min(1, data.progress)) * 100);
-                    status('端末で動画を縮小中… ' + percent + '%');
-                }
-            };
-            worker.postMessage(bytes, [bytes]);
-        });
-    } finally {
-        clearTimeout(timeout);
-        worker?.terminate();
-        URL.revokeObjectURL(url);
-    }
-}
-"""
-
-
 JOBS_ROOT = Path(tempfile.gettempdir()) / "swingtrace-jobs"
+UPLOADS_ROOT = Path(tempfile.gettempdir()) / "swingtrace-uploads"
 JOB_TTL_SECONDS = 24 * 60 * 60
+UPLOAD_TTL_SECONDS = 2 * 60 * 60
 JOB_ID = re.compile(r"[0-9a-f]{32}")
+TRANSFER_ID = re.compile(r"[A-Za-z0-9-]{8,80}")
+MEDIA_URL = "/swingtrace-media"
 # Editing state that is written to disk so a reload of the page can restore it.
 SAVED_FIELDS = ("split", "end", "follow_end", "drawing_scope", "trail_style", "shaft_start",
                 "shaft_points", "style_changed", "shaft_changed", "tracking_seconds")
 
+STATUS = {
+    "head": "AI検出",
+    "shaft": "シャフトから推定",
+    "interpolated": "前後のコマから補間",
+    "missing": "未検出",
+    "manual": "手動修正済み",
+    "excluded": "軌道から除外",
+}
+METHODS = {
+    "compressed": "縮小して送信",
+    "normal": "通常（PCなど）",
+    "mobile": "Android向け（分割送信）",
+}
 
+JOBS_ROOT.mkdir(parents=True, exist_ok=True)
+UPLOADS_ROOT.mkdir(parents=True, exist_ok=True)
+app.add_media_files(MEDIA_URL, JOBS_ROOT)
+
+
+class Cancelled(Exception):
+    """Raised from progress callbacks when the user presses a cancel button."""
+
+
+# --------------------------------------------------------------------------------------
+# Shared model
+# --------------------------------------------------------------------------------------
+_detector: Detector | None = None
+_detector_lock = threading.Lock()
+
+
+def get_detector() -> Detector:
+    global _detector
+    with _detector_lock:
+        if _detector is None:
+            _detector = Detector()
+        return _detector
+
+
+# --------------------------------------------------------------------------------------
+# Chunked uploads (used by the "縮小して送信" and "Android向け（分割送信）" pickers)
+# --------------------------------------------------------------------------------------
+TRANSFERS: dict[str, dict] = {}
+TRANSFERS_LOCK = threading.Lock()
+
+
+def remove_old_uploads() -> None:
+    limit = time.time() - UPLOAD_TTL_SECONDS
+    with TRANSFERS_LOCK:
+        for transfer_id, state in list(TRANSFERS.items()):
+            if state["created"] < limit:
+                TRANSFERS.pop(transfer_id, None)
+    for directory in UPLOADS_ROOT.iterdir():
+        try:
+            if directory.stat().st_mtime < limit:
+                rmtree(directory, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def upload_failure(message: str, status: int = 400) -> JSONResponse:
+    return JSONResponse({"error": message}, status_code=status)
+
+
+@app.post("/api/swingtrace/upload/{transfer_id}/begin")
+async def upload_begin(transfer_id: str, request: Request):
+    if not TRANSFER_ID.fullmatch(transfer_id):
+        return upload_failure("送信IDが不正です。")
+    try:
+        body = await request.json()
+    except ValueError:
+        return upload_failure("送信データが不正です。")
+    size, name = body.get("size"), body.get("name")
+    if type(size) is not int or not 0 < size <= MAX_UPLOAD_MB * 1024 * 1024:
+        return upload_failure(f"空の動画、または{MAX_UPLOAD_MB}MBを超える動画です。")
+    if not isinstance(name, str) or not 0 < len(name) <= 512:
+        return upload_failure("ファイル名が不正です。")
+    remove_old_uploads()
+    directory = UPLOADS_ROOT / uuid4().hex
+    directory.mkdir(parents=True)
+    with TRANSFERS_LOCK:
+        previous = TRANSFERS.pop(transfer_id, None)
+        if previous:
+            rmtree(previous["dir"], ignore_errors=True)
+        TRANSFERS[transfer_id] = dict(name=name, size=size, dir=directory, path=directory / "video",
+                                      received=0, next_seq=0, created=time.time())
+    return {"next_seq": 0}
+
+
+@app.post("/api/swingtrace/upload/{transfer_id}/{seq}")
+async def upload_chunk(transfer_id: str, seq: int, request: Request):
+    with TRANSFERS_LOCK:
+        state = TRANSFERS.get(transfer_id)
+    if state is None:
+        return upload_failure("送信が見つかりません。もう一度送信してください。", 404)
+    data = await request.body()
+    if seq < state["next_seq"]:  # A retried chunk that already arrived.
+        return {"next_seq": state["next_seq"]}
+    if seq != state["next_seq"]:
+        return upload_failure("動画の一部を受信できませんでした。もう一度送信してください。")
+    expected = min(CHUNK_BYTES, state["size"] - state["received"])
+    if not expected or len(data) != expected:
+        return upload_failure("動画の一部を受信できませんでした。もう一度送信してください。")
+    try:
+        with state["path"].open("ab") as output:
+            output.write(data)
+    except OSError:
+        return upload_failure("サーバーに動画を保存できませんでした。", 500)
+    state["next_seq"] += 1
+    state["received"] += len(data)
+    return {"next_seq": state["next_seq"], "complete": state["received"] == state["size"]}
+
+
+@dataclass
+class Upload:
+    name: str
+    size: int
+    path: Path
+    kind: str  # "normal", "mobile" or "compressed"
+
+
+# --------------------------------------------------------------------------------------
+# Job storage (survives a page reload for 24 hours)
+# --------------------------------------------------------------------------------------
 def remove_old_jobs(keep: str | None = None) -> None:
     if not JOBS_ROOT.is_dir():
         return
@@ -565,13 +197,12 @@ def load_detections(directory: Path) -> list[Detection]:
 
 def save_job(job) -> None:
     """Write the editable state so an accidental reload does not lose it."""
-    state = {field: job.get(field) for field in SAVED_FIELDS}
+    state = {name: job.get(name) for name in SAVED_FIELDS}
     state.update(
         info=[job["info"].fps, job["info"].width, job["info"].height, job["info"].frames],
         image_size=job["image_size"], filename=job["filename"],
         corrections={str(i): p for i, p in job.get("corrections", {}).items()},
-        frame=st.session_state.get(f"frame_{job['id']}", 1),
-        shaft_enabled=bool(st.session_state.get(f"shaft_enabled_{job['id']}")),
+        frame=job.get("frame", 1), shaft_enabled=bool(job.get("shaft_enabled")),
     )
     text = json.dumps(state, ensure_ascii=False)
     if text == job.get("saved_state"):
@@ -606,239 +237,42 @@ def restore_job(job_id: str):
         "corrections": {int(i): None if p is None else tuple(p)
                         for i, p in state.get("corrections", {}).items()},
     }
-    for field in SAVED_FIELDS:
-        value = state.get(field)
+    for name in SAVED_FIELDS:
+        value = state.get(name)
         if value is not None:
-            job[field] = value
+            job[name] = value
     if "trail_style" in job:
         job["trail_style"] = tuple(job["trail_style"])
     if "shaft_points" in job:
         job["shaft_points"] = tuple(tuple(p) for p in job["shaft_points"])
     frame = state.get("frame", 1)
-    st.session_state[f"frame_{job_id}"] = frame if type(frame) is int and 1 <= frame <= info.frames else 1
-    st.session_state[f"shaft_enabled_{job_id}"] = bool(state.get("shaft_enabled"))
-    if job.get("drawing_scope") in ("stop", "follow"):
-        st.session_state["drawing_scope"] = job["drawing_scope"]
-    if "trail_style" in job:
-        st.session_state["trail_before"], st.session_state["trail_after"], \
-            st.session_state["trail_thickness"] = job["trail_style"]
+    job["frame"] = frame if type(frame) is int and 1 <= frame <= info.frames else 1
+    job["shaft_enabled"] = bool(state.get("shaft_enabled"))
     job["saved_state"] = None
     return job
 
 
 def discard_job(job) -> None:
     rmtree(job["dir"], ignore_errors=True)
-    st.session_state.pop(f"frame_{job['id']}", None)
-    st.session_state.pop(f"shaft_enabled_{job['id']}", None)
 
 
-if "job" not in st.session_state and "job" in st.query_params:
-    restored = restore_job(st.query_params["job"])
-    if restored is None:
-        del st.query_params["job"]
-        st.info("前回の編集データは保存期間（24時間）を過ぎたか、サーバーの再起動で消えたため復元できませんでした。")
-    else:
-        st.session_state.job = restored
-        st.toast("編集中のデータを復元しました")
-
-share_video = st.components.v2.component(
-    "swingtrace_share_video",
-    html="""<div id="box" hidden><button id="share" type="button" disabled>写真アプリに保存（共有メニュー）</button>
-    <p id="note" role="status"></p></div>""",
-    css="""
-    #box[hidden] { display: none; }
-    #share { min-height: 44px; width: 100%; padding: 8px 12px; font: inherit; cursor: pointer;
-             color: #102821; background: #68e5bd; border: 1px solid #68e5bd; border-radius: 8px; }
-    #share:disabled { opacity: .5; cursor: default; }
-    #note { margin: 6px 0 0; font-size: 14px; color: #bfd2d4; }
-    """,
-    js=r"""
-    export default function ({parentElement, data}) {
-        const box = parentElement.querySelector("#box");
-        const button = parentElement.querySelector("#share");
-        const note = parentElement.querySelector("#note");
-        const name = (data && data.name) || "swingtrace.mp4";
-        const controller = new AbortController();
-        let file = null;
-        if (!navigator.share || !navigator.canShare) return;
-        box.hidden = false;
-        button.disabled = true;
-        note.textContent = "保存の準備をしています…";
-        const fallback = "うまくいかない場合は下の「軌道付きMP4を保存」を使ってください。";
-
-        async function videoSource() {
-            for (let i = 0; i < 50 && !controller.signal.aborted; i++) {
-                const videos = document.querySelectorAll('video[data-testid="stVideo"]');
-                const video = videos[videos.length - 1];
-                const src = video && (video.currentSrc || video.getAttribute("src"));
-                if (src) return src;
-                await new Promise(resolve => setTimeout(resolve, 200));
-            }
-            return null;
-        }
-
-        (async () => {
-            try {
-                const src = await videoSource();
-                if (!src) throw Error();
-                const response = await fetch(src, {signal: controller.signal});
-                if (!response.ok) throw Error();
-                file = new File([await response.blob()], name, {type: "video/mp4"});
-                if (!navigator.canShare({files: [file]})) {
-                    box.hidden = true;
-                    return;
-                }
-                button.disabled = false;
-                note.textContent = "共有メニューで「ビデオを保存」を選ぶと写真アプリに入ります。";
-            } catch (error) {
-                if (!controller.signal.aborted) note.textContent = "保存の準備ができませんでした。" + fallback;
-            }
-        })();
-
-        button.addEventListener("click", async () => {
-            if (!file) return;
-            try {
-                await navigator.share({files: [file]});
-            } catch (error) {
-                if (error.name !== "AbortError") note.textContent = "共有メニューを開けませんでした。" + fallback;
-            }
-        }, {signal: controller.signal});
-        return () => controller.abort();
-    }
-    """,
-)
+def invalidate_export(job) -> None:
+    if job["export"] is not None:
+        job["export"].unlink(missing_ok=True)
+        job["export"] = None
 
 
-def cancel_tracking() -> None:
-    st.session_state["tracking_cancelled"] = True
+def change_shaft_plane(job, start: int | None = None) -> None:
+    if start is not None:
+        job["shaft_start"] = start
+    if job["export"] is not None:
+        invalidate_export(job)
+        job["shaft_changed"] = True
 
 
-def cancel_export() -> None:
-    st.session_state["export_cancelled"] = True
-
-
-st.title("SwingTrace クラブヘッド追跡")
-st.caption("スイング動画を選択 → 自動追跡 → MP4を保存")
-
-STATUS = {
-    "head": "AI検出",
-    "shaft": "シャフトから推定",
-    "interpolated": "前後のコマから補間",
-    "missing": "未検出",
-    "manual": "手動修正済み",
-    "excluded": "軌道から除外",
-}
-
-
-@st.cache_resource(show_spinner=False)
-def get_detector() -> Detector:
-    return Detector()
-
-
-def upload_error(upload) -> str | None:
-    if upload.size == 0:
-        return "動画が空です。端末に保存した動画を選び直してください。"
-    if upload.size > MAX_UPLOAD_MB * 1024 * 1024:
-        return f"動画の容量が上限を超えています。{MAX_UPLOAD_MB} MB以下に短くして選び直してください。"
-    return None
-
-
-def accept_mobile_upload(state: dict, event) -> bool:
-    if not isinstance(event, dict):
-        return False
-    transfer_id = event.get("id")
-    if not isinstance(transfer_id, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,80}", transfer_id):
-        return False
-    kind = event.get("kind")
-    if kind == "begin":
-        if state.get("id") == transfer_id:
-            return False
-        size, name = event.get("size"), event.get("name")
-        if type(size) is not int or not 0 < size <= MAX_UPLOAD_MB * 1024 * 1024:
-            return False
-        if not isinstance(name, str) or not 0 < len(name) <= 512:
-            return False
-        directory = tempfile.TemporaryDirectory(prefix="swingtrace-upload-")
-        state.clear()
-        state.update(id=transfer_id, name=name, size=size, directory=directory,
-                     path=Path(directory.name) / "video", received=0, next_seq=0)
-        return True
-    if kind != "chunk" or state.get("id") != transfer_id or state.get("error"):
-        return False
-    seq = event.get("seq")
-    if type(seq) is not int or seq != state["next_seq"]:
-        return False
-    try:
-        encoded = event.get("data")
-        if not isinstance(encoded, str) or len(encoded) > 4 * ((MOBILE_CHUNK_BYTES + 2) // 3):
-            raise ValueError("送信データのサイズが不正です。")
-        chunk = b64decode(encoded, validate=True)
-        expected = min(MOBILE_CHUNK_BYTES, state["size"] - state["received"])
-        if not expected or len(chunk) != expected:
-            raise ValueError("動画の一部を受信できませんでした。もう一度送信してください。")
-        with state["path"].open("ab") as output:
-            output.write(chunk)
-        state["next_seq"] += 1
-        state["received"] += len(chunk)
-    except ValueError as error:
-        state["error"] = str(error)
-    except OSError:
-        state["error"] = "サーバーに動画を保存できませんでした。"
-    return True
-
-
-class MobileUpload:
-    def __init__(self, state: dict):
-        self.name = state["name"]
-        self.size = state["size"]
-        self.path = state["path"]
-
-
-@st.cache_resource(show_spinner=False)
-def mobile_upload_assets(compress: bool) -> tempfile.TemporaryDirectory:
-    html = (MOBILE_UPLOAD_HTML.replace("__COMPRESS_JS__", COMPRESS_VIDEO_JS if compress else "")
-            .replace("__PREPARE_UPLOAD__", "await prepareUpload(file)" if compress else "file")
-            .replace("__SEND_LABEL__", "縮小して送信" if compress else "動画を送信")
-            .replace("__MAX_SIDE__", str(COMPRESSED_MAX_SIDE))
-            .replace("__MAX_FPS__", str(MOBILE_MAX_FPS))
-            .replace("__ENCODE_SECONDS__", str(MOBILE_MAX_SECONDS + 1))
-            .replace("__MEDIA__", "動画")
-            .replace("__LIMIT__", str(MAX_UPLOAD_MB))
-            .replace("__GALLERY__", "写真・動画から選ぶ")
-            .replace("__ACCEPT__", "video/*")
-            .replace("__AFTER_SEND__", "。下の「自動追跡する」を押してください。"))
-    directory = tempfile.TemporaryDirectory(prefix="swingtrace-mobile-picker-")
-    (Path(directory.name) / "index.html").write_text(html, encoding="utf-8")
-    return directory
-
-
-mobile_picker = components.declare_component(
-    "swingtrace_mobile_import", path=mobile_upload_assets(False).name
-)
-
-
-compressed_picker = components.declare_component(
-    "swingtrace_compressed_import", path=mobile_upload_assets(True).name
-)
-
-
-def mobile_upload(*, compress: bool = False) -> MobileUpload | None:
-    state_key = "swingtrace_compressed_import" if compress else "swingtrace_mobile_import"
-    state = st.session_state.setdefault(state_key, {})
-    picker = compressed_picker if compress else mobile_picker
-    complete = "size" in state and state["received"] == state["size"]
-    event = picker(
-        transfer_id=state.get("id"), next_seq=state.get("next_seq", -1),
-        complete=complete, error=state.get("error"), name=state.get("name", ""),
-        key=f"{state_key}_widget", default=None,
-    )
-    if accept_mobile_upload(state, event):
-        st.rerun()
-    if state.get("error"):
-        st.error(state["error"])
-    return MobileUpload(state) if complete and not state.get("error") else None
-
-
+# --------------------------------------------------------------------------------------
+# Video loading and tracking (run in a worker thread)
+# --------------------------------------------------------------------------------------
 def normalize_mobile(source: Path, output: Path, tick=None) -> VideoInfo:
     # Preserve the detail available to the high-resolution and shaft-crop detection passes.
     scale = (f"scale=w='min({MOBILE_MAX_SIDE},iw)':h='min({MOBILE_MAX_SIDE},ih)':"
@@ -868,7 +302,19 @@ def inspect_mobile_video(path: Path, max_side: int) -> VideoInfo:
     return info
 
 
-def start_job(upload, image_size: int, *, compressed: bool = False):
+@dataclass
+class Progress:
+    """Progress shared between a worker thread and the page's polling timer."""
+    text: str = ""
+    value: float | None = None
+    cancel: threading.Event = field(default_factory=threading.Event)
+
+    def check(self) -> None:
+        if self.cancel.is_set():
+            raise Cancelled()
+
+
+def start_job(upload: Upload, image_size: int, progress: Progress) -> dict:
     job_id = uuid4().hex
     remove_old_jobs()
     root = JOBS_ROOT / job_id
@@ -878,41 +324,36 @@ def start_job(upload, image_size: int, *, compressed: bool = False):
     source = root / "normalized.mp4"
     try:
         started = time.monotonic()
-        mobile = isinstance(upload, MobileUpload)
-        with input_path.open("wb") as file:
-            if mobile:
-                with upload.path.open("rb") as data:
-                    copyfileobj(data, file)
-            else:
-                with upload.getbuffer() as data:
-                    file.write(data)
-        loading = st.empty()
-        loading.info("動画を読み込んでいます…")
+        with upload.path.open("rb") as data, input_path.open("wb") as file:
+            copyfileobj(data, file)
+        progress.text, progress.value = "動画を読み込んでいます…", None
+        progress.check()
+
+        def tick(elapsed: float) -> None:
+            progress.text = f"動画を読み込んでいます… {elapsed:.0f}秒"
+            progress.check()
+
         try:
-            if compressed:
+            if upload.kind == "compressed":
                 info = inspect_mobile_video(input_path, COMPRESSED_MAX_SIDE)
                 input_path.replace(source)
             else:
-                # Updating the message lets the cancel button stop the conversion.
-                info = (normalize_mobile if mobile else normalize)(
-                    input_path, source,
-                    lambda elapsed: loading.info(f"動画を読み込んでいます… {elapsed:.0f}秒"),
-                )
+                info = (normalize_mobile if upload.kind == "mobile" else normalize)(input_path, source, tick)
                 input_path.unlink()
         except RuntimeError as error:
             raise RuntimeError(f"動画は受信済みですが、読み込みに失敗しました。{error}") from error
-        finally:
-            loading.empty()
-        with st.spinner("SwingTraceモデルを準備中です。初回は約40MBを取得します…"):
-            detector = get_detector()
-        progress = st.progress(0, text="クラブヘッドを追跡しています…")
-        try:
-            detections = analyze(
-                source, info, detector, image_size,
-                lambda done, total: progress.progress(done / total, text=f"自動追跡中 · {done:,} / {total:,} コマ"),
-            )
-        finally:
-            progress.empty()
+        progress.check()
+        progress.text = "SwingTraceモデルを準備中です。初回は約40MBを取得します…"
+        detector = get_detector()
+        progress.check()
+        progress.text, progress.value = "クラブヘッドを追跡しています…", 0.0
+
+        def step(done: int, total: int) -> None:
+            progress.value = done / total
+            progress.text = f"自動追跡中 · {done:,} / {total:,} コマ"
+            progress.check()
+
+        detections = analyze(source, info, detector, image_size, step)
         save_detections(root, detections)
     except BaseException:
         # Also runs when the analysis is stopped with the cancel button.
@@ -921,313 +362,1166 @@ def start_job(upload, image_size: int, *, compressed: bool = False):
     return {
         "id": job_id, "dir": root, "source": source, "info": info,
         "detections": detections, "image_size": image_size,
-        "split": None, "end": None, "export": None,
+        "split": None, "end": None, "export": None, "frame": 1, "shaft_enabled": False,
         "filename": f"{Path(upload.name).stem}_swingtrace.mp4",
         "tracking_seconds": round(time.monotonic() - started, 1),
     }
 
 
-def invalidate_export(job) -> None:
-    if job["export"] is not None:
-        job["export"].unlink(missing_ok=True)
-        job["export"] = None
-
-
-def move_to(key: str, position: int) -> None:
-    st.session_state[key] = position
-
-
-def request_follow_export() -> None:
-    st.session_state["drawing_scope"] = "follow"
-    st.session_state["job"]["follow_export_requested"] = True
-
-
-def change_shaft_plane(job, start: int | None = None) -> None:
-    if start is not None:
-        job["shaft_start"] = start
-    if job["export"] is not None:
-        invalidate_export(job)
-        job["shaft_changed"] = True
-
-
-def apply_review_event() -> None:
-    job = st.session_state["job"]
-    job_id = job["id"]
-    event = st.session_state.get(f"click_{job_id}")
-    if not isinstance(event, dict) or not isinstance(event.get("id"), str):
-        return
-    kind = event.get("kind")
-    if kind not in ("seek", "shaft"):
-        return
-    job["review_ack"] = event["id"]
-    position = event.get("frame")
-    if type(position) is not int or not 1 <= position <= job["info"].frames:
-        return
-    if kind == "seek":
-        move_to(f"frame_{job_id}", position)
-        return
-    if (not st.session_state.get(f"shaft_enabled_{job_id}") or
-            position != job.get("shaft_start", 0) + 1 or
-            position != st.session_state.get(f"frame_{job_id}", 1)):
-        return
-    points = event.get("points")
-    if not isinstance(points, list) or len(points) != 2 or not all(
-        isinstance(point, list) and len(point) == 2 and
-        all(type(value) in (int, float) and 0 <= value <= 1 for value in point)
-        for point in points
-    ):
-        return
-    updated = (tuple(points[0]), tuple(points[1]))
-    if updated != job.get("shaft_points", DEFAULT_SHAFT_POINTS):
-        job["shaft_points"] = updated
-        change_shaft_plane(job)
-
-
-
-with st.container():
-    st.subheader("動画を選択")
-    method = st.radio("動画の取り込み方法", ("縮小して送信", "通常（PCなど）", "Android向け（分割送信）"),
-                      horizontal=True)
-    compressed = method == "縮小して送信"
-    if not compressed:
-        st.session_state.pop("swingtrace_compressed_import", None)
-    if method != "Android向け（分割送信）":
-        st.session_state.pop("swingtrace_mobile_import", None)
-    if compressed:
-        st.caption(f"端末内で長辺最大{COMPRESSED_MAX_SIDE:,} px・最大{MOBILE_MAX_FPS} fpsに変換し、"
-                   f"縮小版を送信します。動画は{MAX_UPLOAD_MB} MB・{MOBILE_MAX_SECONDS}秒までです。"
-                   "軌道付きMP4も縮小版の解像度で保存します。")
-        upload = mobile_upload(compress=True)
-    elif method == "Android向け（分割送信）":
-        upload = mobile_upload()
-        st.caption(f"上限{MAX_UPLOAD_MB} MB・{MOBILE_MAX_SECONDS}秒。"
-                   f"解析用の映像は長辺{MOBILE_MAX_SIDE:,} px・最大{MOBILE_MAX_FPS} fpsです。")
-    else:
-        upload = st.file_uploader("動画を選択", type=None)
-        st.caption(f"上限{MAX_UPLOAD_MB} MB・{MAX_SECONDS}秒・{MAX_FRAMES:,}コマ。"
-                   "ファイル名が出ない場合は「Android向け（分割送信）」を選んでください。")
-    upload_ready = False
-    if upload is not None:
-        error = upload_error(upload)
-        upload_ready = error is None
-        if error:
-            st.error(error)
-        else:
-            st.success(f"動画を受け取りました（{upload.size / (1024 * 1024):.1f} MB）。「自動追跡する」を押してください。")
-    image_size = st.radio("追跡モード", [640, 480], format_func=lambda size: {
-        640: "標準", 480: "高速",
-    }[size], horizontal=True)
-    st.caption("高速は処理が速い代わりに、小さく写ったヘッドを見落としやすくなります。"
-               "ヘッドがぼける場合は、明るい場所で60 fpsで撮影すると検出しやすくなります。")
-    st.session_state.setdefault("drawing_scope", "follow")
-    scope = st.radio(
-        "軌道の描画範囲", ("stop", "follow"),
-        format_func=lambda value: {
-            "stop": "体に隠れるまで",
-            "follow": "隠れた区間も補完してフォローまで",
-        }[value], horizontal=True, key="drawing_scope",
+def derive(job: dict, scope: str) -> SimpleNamespace:
+    """Trajectory values that only change when the editing state changes (not on seeking)."""
+    key = (scope, job.get("end"), job.get("follow_end"), job.get("split"),
+           tuple(sorted(job.get("corrections", {}).items())))
+    cached = job.get("_derived")
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    info = job["info"]
+    path = estimate_path(job["detections"], job.get("corrections", {}), info.fps, info.width, info.height)
+    suggestion = estimate_timing(path, info.fps, info.height)
+    include_follow = scope == "follow"
+    end_key = "follow_end" if include_follow else "end"
+    last_seen = next((i for i in reversed(range(len(path))) if path[i].point is not None), suggestion.end)
+    default_end = last_seen
+    if not include_follow:
+        default_end = suggestion.end if suggestion.occlusion_found else -1
+    manual_end = job.get(end_key)
+    end = default_end if manual_end is None else manual_end
+    render_path = render_trajectory(
+        path, info.fps, info.width, info.height, end,
+        occlusion_end=suggestion.end if include_follow and suggestion.occlusion_found else None,
     )
-    with st.expander("軌道線の色と太さ"):
-        st.session_state.setdefault("trail_before", DEFAULT_TRAIL_STYLE.before)
-        st.session_state.setdefault("trail_after", DEFAULT_TRAIL_STYLE.after)
-        st.session_state.setdefault("trail_thickness", DEFAULT_TRAIL_STYLE.thickness)
-        colors = st.columns(2)
-        before_color = colors[0].color_picker("切り替え前の色", key="trail_before")
-        after_color = colors[1].color_picker("切り替え後の色", key="trail_after")
-        thickness = st.slider("線の太さ（短辺1080px換算）", 1, 16, key="trail_thickness",
-                              format="%d px")
-    style = TrailStyle(before_color, after_color, thickness)
-    style_key = (style.before, style.after, style.thickness)
-    auto_export = st.checkbox("解析後に軌道付きMP4も自動で作成", value=True)
-    loaded = st.session_state.get("job")
-    if st.session_state.pop("tracking_cancelled", False):
-        st.info("自動追跡を中止しました。")
-    if st.button("自動追跡する", disabled=not upload_ready, type="primary"):
-        st.button("中止", key="cancel_tracking", on_click=cancel_tracking,
-                  help="動画の読み込み中・自動追跡中のどちらでも止められます。")
+    split = job.get("split")
+    split = suggestion.split if split is None else split
+    split = split if split is not None and split <= end else None
+    result = SimpleNamespace(
+        path=path, suggestion=suggestion, include_follow=include_follow, end_key=end_key,
+        last_seen=last_seen, manual_end=manual_end, end=end, render_path=render_path, split=split,
+        has_tracking=any(sample.point is not None for sample in path),
+        direct=sum(sample.source == "head" for sample in path),
+        estimated=sum(sample.source in ("shaft", "interpolated") for sample in path),
+        missing=sum(sample.source == "missing" for sample in render_path[:end + 1]),
+        auto_filled=sum(before.point is None and after.point is not None
+                        for before, after in zip(path[:end + 1], render_path[:end + 1])),
+        can_export=end >= 0 and any(p.point is not None for p in render_path[:end + 1]),
+    )
+    job["_derived"] = (key, result)
+    return result
+
+
+# --------------------------------------------------------------------------------------
+# Browser-side code
+# --------------------------------------------------------------------------------------
+STYLE = r"""
+<style>
+:root {
+    color-scheme: dark;
+    --golf-bg: #101c21; --golf-panel: #172a30; --golf-control: #223a42;
+    --golf-border: #41616a; --golf-text: #eff7f6; --golf-muted: #bfd2d4; --golf-accent: #68e5bd;
+    --q-primary: #68e5bd; --q-dark: #172a30; --q-dark-page: #101c21;
+}
+html, body, body.body--dark { background: var(--golf-bg) !important; color: var(--golf-text); }
+.nicegui-content { padding: 1rem; }
+.st-main { width: 100%; max-width: 1000px; margin: 0 auto; gap: .75rem; }
+.st-caption { color: var(--golf-muted); font-size: .875rem; line-height: 1.5; }
+.st-title { font-size: 2rem; font-weight: 700; line-height: 1.2; }
+.st-subheader { font-size: 1.35rem; font-weight: 600; margin-top: .5rem; }
+.st-divider { border-top: 1px solid var(--golf-border); width: 100%; margin: .75rem 0; }
+.st-box { padding: .6rem .9rem; border-radius: 7px; background: var(--golf-control); width: 100%; }
+.st-box.error { border-left: 4px solid #ff6b6b; }
+.st-box.success { border-left: 4px solid var(--golf-accent); }
+.st-box.warning { border-left: 4px solid #ffc857; }
+.st-box.info { border-left: 4px solid #58b4ef; }
+.q-btn { text-transform: none; }
+.q-btn.bg-primary { color: #102821 !important; }
+.q-expansion-item { background: var(--golf-panel); border: 1px solid var(--golf-border); border-radius: 7px; width: 100%; }
+.q-uploader { width: 100%; background: var(--golf-panel); }
+html { scrollbar-width: thin; }
+html::-webkit-scrollbar:vertical { width: 12px; }
+html::-webkit-scrollbar-track:vertical { background: #101c21; }
+html::-webkit-scrollbar-thumb:vertical { background: #48656c; border: 2px solid #101c21; border-radius: 6px; }
+@media (pointer: coarse) { .nicegui-content { padding-right: max(1.5rem, env(safe-area-inset-right)); } }
+
+/* Page scrollbar for touch screens */
+#st-rail { position: fixed; top: 1rem; bottom: max(8px, env(safe-area-inset-bottom));
+           right: max(3px, env(safe-area-inset-right)); width: 14px; z-index: 3000;
+           background: #172a30; border-radius: 7px; touch-action: none; user-select: none; }
+#st-rail[hidden] { display: none; }
+#st-thumb { position: absolute; left: 2px; right: 2px; background: #66878e; border-radius: 5px; }
+
+/* Review preview */
+#st-review { position: relative; margin: 0 auto; width: 100%; }
+#st-review img { display: block; width: 100%; user-select: none; border-radius: 7px; }
+#st-shaft-editor { position: absolute; inset: 0; overflow: hidden; pointer-events: none; touch-action: none; }
+#st-shaft-editor[hidden] { display: none; }
+#st-shaft-editor svg { display: block; width: 100%; height: 100%; }
+#st-shaft-line { stroke: white; stroke-width: 2; }
+#st-shaft-hit { stroke: transparent; stroke-width: 26; pointer-events: stroke; }
+#st-shaft-hit, .st-shaft-handle { touch-action: none; cursor: grab; }
+.st-shaft-handle { position: absolute; width: 40px; height: 40px; transform: translate(-50%, -50%); pointer-events: auto; }
+.st-shaft-handle::after { content: ""; position: absolute; inset: 12px; border-radius: 50%;
+                          border: 2px solid #163c30; background: #58d6ef; }
+.st-shaft-handle[data-point="1"]::after { background: #e9f38a; }
+#st-review-controls { position: absolute; inset: 6px 6px auto; box-sizing: border-box; color: #eff7f6;
+                      background: rgba(16, 28, 33, .92); border-radius: 7px; padding: 2px 6px 4px;
+                      font: 14px system-ui, sans-serif; }
+#st-review-controls.bottom { inset: auto 6px 6px; }
+#st-review-controls[hidden] { display: none; }
+.st-review-row { display: flex; align-items: center; gap: 6px; }
+.st-review-status { justify-content: space-between; min-height: 30px; padding-left: 4px; }
+#st-review button, .st-picker button, .st-share button {
+    min-width: 44px; min-height: 38px; border: 1px solid #41616a; border-radius: 5px;
+    color: #eff7f6; background: #223a42; font: inherit; cursor: pointer; }
+#st-review button:disabled, .st-picker button:disabled, .st-share button:disabled { opacity: .45; cursor: default; }
+#st-move-controls { min-height: 30px !important; border: 0 !important; background: transparent !important; }
+#st-position { flex: 1; min-width: 0; margin: 0; height: 38px; accent-color: #68e5bd; cursor: pointer; touch-action: none; }
+@media (pointer: coarse) { #st-review button, #st-position { min-height: 44px; } }
+
+/* Chunked upload picker */
+.st-picker { padding: 12px; background: #172a30; border: 1px solid #41616a; border-radius: 8px; width: 100%; }
+.st-picker button { padding: 12px; border-radius: 6px; margin: 4px 4px 4px 0; }
+.st-picker .send { background: #68e5bd; color: #102821; }
+.st-picker .name { margin: 10px 0; overflow-wrap: anywhere; font-weight: bold; }
+.st-picker .status { font-size: 14px; line-height: 1.6; white-space: pre-wrap; }
+.st-picker progress { width: 100%; height: 18px; accent-color: #68e5bd; }
+.st-picker small { display: block; margin: 8px 0; color: #bfd2d4; line-height: 1.6; }
+
+/* Share */
+.st-share .share { min-height: 44px; width: 100%; padding: 8px 12px; color: #102821; background: #68e5bd; border-color: #68e5bd; border-radius: 8px; }
+.st-share p { margin: 6px 0 0; font-size: 14px; color: #bfd2d4; }
+</style>
+"""
+
+SCRIPT = r"""
+<script>
+(() => {
+  const waitFor = (selector, done, tries = 100) => {
+    const el = document.querySelector(selector);
+    if (el) return done(el);
+    if (tries > 0) setTimeout(() => waitFor(selector, done, tries - 1), 50);
+  };
+  const eventId = () => Date.now().toString(36) + Math.random().toString(36).slice(2);
+  const clamp = (value, min = 0, max = 1) => Math.max(min, Math.min(max, value));
+  const percent = (value) => (value * 100) + "%";
+
+  // ---------------- Page scrollbar for touch screens ----------------
+  function mountScrollbar() {
+    if (document.getElementById("st-rail")) return;
+    const rail = document.createElement("div");
+    rail.id = "st-rail"; rail.hidden = true; rail.tabIndex = 0;
+    rail.setAttribute("role", "scrollbar"); rail.setAttribute("aria-label", "ページの縦スクロール");
+    rail.setAttribute("aria-orientation", "vertical");
+    rail.setAttribute("aria-valuemin", "0"); rail.setAttribute("aria-valuemax", "100");
+    const thumb = document.createElement("div");
+    thumb.id = "st-thumb"; rail.appendChild(thumb); document.body.appendChild(rail);
+    const page = document.scrollingElement;
+    const touch = matchMedia("(pointer: coarse)");
+    let maxScroll = 0, travel = 0, drag = null;
+    function sync() {
+      maxScroll = Math.max(0, page.scrollHeight - page.clientHeight);
+      rail.hidden = !touch.matches || maxScroll < 2;
+      if (rail.hidden) return;
+      const height = rail.clientHeight;
+      const thumbHeight = Math.min(height, Math.max(44, height * page.clientHeight / page.scrollHeight));
+      travel = height - thumbHeight;
+      const fraction = clamp(page.scrollTop / maxScroll);
+      thumb.style.height = thumbHeight + "px";
+      thumb.style.top = fraction * travel + "px";
+      rail.setAttribute("aria-valuenow", Math.round(fraction * 100));
+    }
+    function scrollAt(clientY) {
+      if (!travel) return;
+      const top = clientY - rail.getBoundingClientRect().top - drag.offset;
+      page.scrollTop = maxScroll * clamp(top / travel);
+      sync();
+    }
+    rail.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || drag || !travel) return;
+      event.preventDefault();
+      const box = thumb.getBoundingClientRect();
+      const onThumb = event.clientY >= box.top && event.clientY <= box.bottom;
+      drag = {id: event.pointerId, offset: onThumb ? event.clientY - box.top : box.height / 2};
+      rail.setPointerCapture(event.pointerId);
+      if (!onThumb) scrollAt(event.clientY);
+    });
+    rail.addEventListener("pointermove", event => { if (drag?.id === event.pointerId) scrollAt(event.clientY); });
+    rail.addEventListener("lostpointercapture", event => { if (drag?.id === event.pointerId) drag = null; });
+    rail.addEventListener("keydown", event => {
+      const steps = {ArrowUp: -40, ArrowDown: 40, PageUp: -page.clientHeight,
+                     PageDown: page.clientHeight, Home: -maxScroll, End: maxScroll};
+      if (!Object.hasOwn(steps, event.key)) return;
+      event.preventDefault();
+      page.scrollTop += steps[event.key];
+      sync();
+    });
+    document.addEventListener("scroll", sync, {capture: true});
+    window.addEventListener("resize", sync);
+    touch.addEventListener("change", sync);
+    new ResizeObserver(sync).observe(document.body);
+    sync();
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", mountScrollbar);
+  else mountScrollbar();
+
+  // ---------------- Review preview with frame controls and shaft editor ----------------
+  const review = {mounted: false};
+  function mountReview(root) {
+    const $ = (id) => root.querySelector("#" + id);
+    Object.assign(review, {
+      root, photo: $("st-photo"), controls: $("st-review-controls"), position: $("st-position"),
+      number: $("st-frame-number"), previous: $("st-previous"), next: $("st-next"),
+      moveControls: $("st-move-controls"), editor: $("st-shaft-editor"), line: $("st-shaft-line"),
+      hit: $("st-shaft-hit"), currentFrame: null, pendingSeek: null, shaftPoints: null,
+      shaftExtension: null, shaftDrag: null, pendingShaft: null, mounted: true,
+    });
+    review.handles = [...review.editor.querySelectorAll(".st-shaft-handle")];
+    const r = review;
+    const send = (value) => emitEvent("swingtrace_review", value);
+    function drawShaft() {
+      const [a, b] = r.shaftPoints;
+      for (const line of [r.line, r.hit]) {
+        line.setAttribute("x1", percent(a[0]));
+        line.setAttribute("y1", percent(a[1]));
+        line.setAttribute("x2", percent(a[0] + (b[0] - a[0]) * r.shaftExtension));
+        line.setAttribute("y2", percent(a[1] + (b[1] - a[1]) * r.shaftExtension));
+      }
+      r.handles.forEach((handle, i) => {
+        handle.style.left = percent(r.shaftPoints[i][0]);
+        handle.style.top = percent(r.shaftPoints[i][1]);
+      });
+    }
+    r.drawShaft = drawShaft;
+    function shaftPosition(event) {
+      const bounds = r.photo.getBoundingClientRect();
+      return [(event.clientX - bounds.left) / bounds.width, (event.clientY - bounds.top) / bounds.height];
+    }
+    r.editor.addEventListener("pointerdown", (event) => {
+      const target = event.target;
+      if (event.button !== 0 || r.shaftDrag || r.pendingSeek || r.pendingShaft || !r.shaftPoints ||
+          (target !== r.hit && !r.handles.includes(target))) return;
+      r.shaftDrag = {id: event.pointerId, frame: r.currentFrame, start: shaftPosition(event),
+                     point: target === r.hit ? null : Number(target.dataset.point), original: r.shaftPoints};
+      target.setPointerCapture(event.pointerId);
+      event.preventDefault();
+    });
+    r.editor.addEventListener("pointermove", (event) => {
+      if (r.shaftDrag?.id !== event.pointerId) return;
+      const {original, point, start} = r.shaftDrag;
+      const delta = shaftPosition(event).map((value, i) => value - start[i]);
+      if (point === null) {
+        const limits = delta.map((value, i) => clamp(value, -Math.min(original[0][i], original[1][i]),
+                                                     1 - Math.max(original[0][i], original[1][i])));
+        r.shaftPoints = original.map(p => p.map((value, i) => value + limits[i]));
+      } else {
+        r.shaftPoints = original.map((p, j) => j === point ? p.map((value, i) => clamp(value + delta[i])) : p);
+      }
+      drawShaft();
+    });
+    r.editor.addEventListener("pointerup", (event) => {
+      if (r.shaftDrag?.id !== event.pointerId) return;
+      const {frame: editedFrame, original} = r.shaftDrag;
+      r.shaftDrag = null;
+      if (original.every((point, i) => point.every((value, j) => value === r.shaftPoints[i][j]))) return;
+      r.pendingShaft = eventId();
+      send({kind: "shaft", id: r.pendingShaft, frame: editedFrame, points: r.shaftPoints});
+    });
+    r.editor.addEventListener("lostpointercapture", (event) => {
+      if (r.shaftDrag?.id !== event.pointerId) return;
+      r.shaftPoints = r.shaftDrag.original;
+      r.shaftDrag = null;
+      drawShaft();
+    });
+    function updateControls() {
+      r.number.textContent = r.position.value + " / " + r.position.max + " コマ";
+      r.previous.disabled = Number(r.position.value) <= 1;
+      r.next.disabled = Number(r.position.value) >= Number(r.position.max);
+    }
+    r.updateControls = updateControls;
+    function seek(target) {
+      if (r.currentFrame === null || r.shaftDrag || r.pendingShaft) return;
+      r.position.value = target;
+      updateControls();
+      if (r.pendingSeek === null && Number(r.position.value) === r.currentFrame) return;
+      r.pendingSeek = eventId();
+      send({kind: "seek", id: r.pendingSeek, frame: Number(r.position.value)});
+    }
+    r.position.addEventListener("input", updateControls);
+    r.position.addEventListener("change", () => seek(r.position.value));
+    r.previous.addEventListener("click", () => seek(Number(r.position.value) - 1));
+    r.next.addEventListener("click", () => seek(Number(r.position.value) + 1));
+    r.moveControls.addEventListener("click", () => {
+      const direction = r.controls.classList.toggle("bottom") ? "上へ" : "下へ";
+      r.moveControls.textContent = direction;
+      r.moveControls.setAttribute("aria-label", "操作バーを" + direction + "移動");
+    });
+    if (review.queued) { const args = review.queued; review.queued = null; renderReview(args); }
+  }
+  function renderReview(args) {
+    const r = review;
+    if (!r.mounted || !document.body.contains(r.root)) {
+      r.mounted = false;
+      r.queued = args;
+      waitFor("#st-review", mountReview);
+      return;
+    }
+    r.currentFrame = args.frame;
+    r.position.max = args.total_frames;
+    r.controls.hidden = args.total_frames < 2;
+    if (args.ack === r.pendingSeek) r.pendingSeek = null;
+    if (r.pendingSeek === null) r.position.value = r.currentFrame;
+    r.updateControls();
+    if (args.ack === r.pendingShaft) r.pendingShaft = null;
+    if (!args.shaft_points) { r.shaftDrag = null; r.pendingShaft = null; }
+    if (!r.shaftDrag && !r.pendingShaft) r.shaftPoints = args.shaft_points;
+    r.shaftExtension = args.shaft_extension;
+    r.editor.hidden = !r.shaftPoints;
+    if (r.shaftPoints) r.drawShaft();
+    if (args.image) {
+      const url = "data:image/jpeg;base64," + args.image;
+      if (r.photo.getAttribute("src") !== url) {
+        r.root.style.maxWidth = Math.round(Math.min(960, 720 * args.aspect)) + "px";
+        r.photo.style.aspectRatio = args.aspect;
+        r.photo.src = url;
+      }
+    }
+  }
+
+  // ---------------- Chunked upload picker (optionally compressed on the device) ----------------
+  async function compressVideo(bytes, o, status) {
+    const workerCode = `
+      self.onmessage = async ({data: bytes}) => {
+        try {
+          const core = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.10/dist/umd/ffmpeg-core';
+          importScripts(core + '.js');
+          const wasmURL = core + '.wasm';
+          const ffmpeg = await createFFmpegCore({
+            mainScriptUrlOrBlob: core + '.js#' + btoa(JSON.stringify({wasmURL})),
+          });
+          ffmpeg.FS.writeFile('input', new Uint8Array(bytes), {canOwn: true});
+          const scale = "scale=w='min(${o.maxSide},iw)':h='min(${o.maxSide},ih)':" +
+            "force_original_aspect_ratio=decrease:force_divisible_by=2," +
+            "setsar=1,fps='min(source_fps,${o.maxFps})'";
+          ffmpeg.setProgress(({progress}) => postMessage({progress}));
+          const result = ffmpeg.exec('-loglevel', 'error', '-threads', '1', '-i', 'input',
+            '-map', '0:v:0', '-map', '0:a:0?', '-filter_threads', '1', '-vf', scale,
+            '-t', '${o.encodeSeconds}', '-c:v', 'libx264', '-threads:v', '1',
+            '-preset', 'ultrafast', '-crf', '24', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', 'output.mp4');
+          if (result !== 0) throw Error('変換に失敗しました。');
+          const output = ffmpeg.FS.readFile('output.mp4');
+          postMessage({output}, [output.buffer]);
+        } catch {
+          postMessage({failed: true});
+        }
+      };
+    `;
+    const url = URL.createObjectURL(new Blob([workerCode], {type: "text/javascript"}));
+    let worker, timeout;
+    try {
+      worker = new Worker(url);
+      return await new Promise((resolve, reject) => {
+        timeout = setTimeout(() => reject(Error("縮小に時間がかかっています。")), 180000);
+        worker.onerror = () => reject(Error("端末での縮小を開始できませんでした。"));
+        worker.onmessage = ({data}) => {
+          if (data.failed) reject(Error("端末で動画を縮小できませんでした。"));
+          else if (data.output) resolve(data.output);
+          else if (Number.isFinite(data.progress)) {
+            status("端末で動画を縮小中… " + Math.round(clamp(data.progress) * 100) + "%");
+          }
+        };
+        worker.postMessage(bytes, [bytes]);
+      });
+    } finally {
+      clearTimeout(timeout);
+      worker?.terminate();
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  function mountPicker(o) {
+    waitFor(".st-picker-root", (root) => {
+      const sendLabel = o.compress ? "縮小して送信" : "動画を送信";
+      root.innerHTML = `<div class="st-picker"><button class="choose">① ファイルから動画を選ぶ</button>` +
+        `<button class="gallery">写真・動画から選ぶ</button><input type="file" class="files" hidden>` +
+        `<input type="file" class="videos" accept="video/*" hidden><div class="name">動画はまだ選ばれていません</div>` +
+        `<button class="send" disabled>② ${sendLabel}</button><progress value="0" max="100"></progress>` +
+        `<div class="status" role="status">端末内に保存した動画を選んでください（${o.limitMb}MBまで）</div>` +
+        `<small>動画名が出たら「② ${sendLabel}」を押してください${o.afterSend}</small></div>`;
+      const q = (c) => root.querySelector("." + c);
+      const bar = root.querySelector("progress");
+      let file = null, busy = false, picker = false, prepared = null;
+      const status = (t) => { q("status").textContent = t; };
+      const controls = () => {
+        for (const c of ["choose", "gallery", "files", "videos"]) q(c).disabled = busy;
+        q("send").disabled = busy || !file;
+      };
+      for (const [button, input] of [["choose", "files"], ["gallery", "videos"]]) {
+        q(button).onclick = () => { picker = true; q(input).value = ""; q(input).click(); };
+        q(input).onchange = () => {
+          picker = false;
+          const f = q(input).files[0];
+          if (!f) return;
+          file = f;
+          q("name").textContent = f.name + "（" + (f.size / 1048576).toFixed(1) + " MB）";
+          bar.value = 0;
+          if (!f.size || f.size > o.limitMb * 1048576) {
+            file = null;
+            status(`空の動画、または${o.limitMb}MBを超える動画です。別の動画を選んでください。`);
+          } else status(`動画を選択しました。「② ${sendLabel}」を押してください。`);
+          controls();
+        };
+      }
+      window.addEventListener("focus", () => {
+        if (picker) setTimeout(() => {
+          if (picker) { picker = false; status("動画名がまだ返っていません。「① ファイルから動画を選ぶ」で端末内の動画を選んでください。"); }
+        }, 2000);
+      });
+      async function prepareUpload(source) {
+        if (prepared?.source === source) return prepared.video;
+        status("端末で動画を縮小しています… 初回は変換機能を読み込みます。");
+        try {
+          const output = await compressVideo(await source.arrayBuffer(), o, status);
+          if (output.byteLength >= source.size) throw Error("この動画は縮小しても容量が小さくなりませんでした。");
+          if (!output.byteLength || output.byteLength > o.limitMb * 1048576)
+            throw Error("縮小版を送信できません。短い動画を選び直してください。");
+          const stem = source.name.replace(/\.[^.]+$/, "").slice(0, 240) || "swing";
+          const video = new File([output], stem + ".mp4", {type: "video/mp4"});
+          prepared = {source, video};
+          q("name").textContent = source.name + "（" + (source.size / 1048576).toFixed(1) +
+            " MB → " + (video.size / 1048576).toFixed(1) + " MB）";
+          return video;
+        } catch (error) {
+          throw Error(error.message + " 「通常（PCなど）」または「Android向け（分割送信）」も選べます。");
+        }
+      }
+      async function post(url, body, json) {
+        for (let attempt = 1; ; attempt++) {
+          const abort = new AbortController();
+          const timer = setTimeout(() => abort.abort(), 30000);
+          try {
+            const response = await fetch(url, {method: "POST", body, signal: abort.signal,
+              headers: json ? {"Content-Type": "application/json"} : {"Content-Type": "application/octet-stream"}});
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) throw Object.assign(Error(data.error || "送信に失敗しました。"), {fatal: true});
+            return data;
+          } catch (error) {
+            if (error.fatal || attempt >= 3) throw Error(error.fatal ? error.message :
+              "応答がありません。アプリを開き直してから、もう一度送信してください。");
+            status("接続を確認して再送しています…");
+          } finally { clearTimeout(timer); }
+        }
+      }
+      q("send").onclick = async () => {
+        if (!file || busy) return;
+        const id = eventId() + "-" + eventId();
+        busy = true; controls();
+        try {
+          const chosen = o.compress ? await prepareUpload(file) : file;
+          status("送信を開始しています…");
+          const base = `/api/swingtrace/upload/${id}`;
+          await post(base + "/begin", JSON.stringify({name: chosen.name, size: chosen.size}), true);
+          let seq = 0;
+          for (let offset = 0; offset < chosen.size; offset += o.chunk) {
+            const end = Math.min(chosen.size, offset + o.chunk);
+            status("動画を送信中… " + Math.floor(offset / chosen.size * 100) + "%");
+            await post(`${base}/${seq}`, chosen.slice(offset, end), false);
+            seq++;
+            bar.value = Math.round(end / chosen.size * 100);
+          }
+          emitEvent("swingtrace_transfer", {id, kind: o.kind});
+          status("受信完了" + o.afterSend);
+        } catch (e) {
+          status(e.message);
+        } finally { busy = false; controls(); }
+      };
+    });
+  }
+
+  // ---------------- Share sheet (save to Photos on iPhone) ----------------
+  const shareCache = {url: null, file: null};
+  function mountShare(o) {
+    waitFor(".st-share-root", async (root) => {
+      if (!navigator.share || !navigator.canShare) { root.innerHTML = ""; return; }
+      root.innerHTML = `<div class="st-share"><button class="share" type="button" disabled>写真アプリに保存（共有メニュー）</button>` +
+        `<p role="status"></p></div>`;
+      const button = root.querySelector("button"), note = root.querySelector("p");
+      const fallback = "うまくいかない場合は下の「軌道付きMP4を保存」を使ってください。";
+      let file = null;
+      note.textContent = "保存の準備をしています…";
+      button.onclick = async () => {
+        if (!file) return;
+        try { await navigator.share({files: [file]}); }
+        catch (error) { if (error.name !== "AbortError") note.textContent = "共有メニューを開けませんでした。" + fallback; }
+      };
+      try {
+        if (shareCache.url === o.url) file = shareCache.file;
+        else {
+          const response = await fetch(o.url);
+          if (!response.ok) throw Error();
+          file = new File([await response.blob()], o.name, {type: "video/mp4"});
+          Object.assign(shareCache, {url: o.url, file});
+        }
+        if (!navigator.canShare({files: [file]})) { root.innerHTML = ""; return; }
+        button.disabled = false;
+        note.textContent = "共有メニューで「ビデオを保存」を選ぶと写真アプリに入ります。";
+      } catch { note.textContent = "保存の準備ができませんでした。" + fallback; }
+    });
+  }
+
+  window.SwingTrace = {render: renderReview, mountPicker, mountShare};
+})();
+</script>
+"""
+
+REVIEW_HTML = """
+<div id="st-review">
+  <img id="st-photo" alt="スイング動画の確認コマ" draggable="false">
+  <div id="st-shaft-editor" hidden>
+    <svg aria-hidden="true"><line id="st-shaft-line"></line><line id="st-shaft-hit"></line></svg>
+    <span class="st-shaft-handle" data-point="0" title="ヘッド側の調整点"></span>
+    <span class="st-shaft-handle" data-point="1" title="グリップ側の調整点"></span>
+  </div>
+  <div id="st-review-controls" role="group" aria-label="コマの移動" hidden>
+    <div class="st-review-row st-review-status">
+      <span id="st-frame-number"></span>
+      <button id="st-move-controls" type="button" aria-label="操作バーを下へ移動">下へ</button>
+    </div>
+    <div class="st-review-row">
+      <button id="st-previous" type="button" aria-label="前のコマ">◀</button>
+      <input id="st-position" type="range" min="1" step="1" aria-label="コマ番号">
+      <button id="st-next" type="button" aria-label="次のコマ">▶</button>
+    </div>
+  </div>
+</div>
+"""
+
+
+# --------------------------------------------------------------------------------------
+# Small UI helpers for captions, messages and headings
+# --------------------------------------------------------------------------------------
+def caption(text: str) -> ui.label:
+    return ui.label(text).classes("st-caption")
+
+
+def message(kind: str, text: str) -> ui.label:
+    return ui.label(text).classes(f"st-box {kind}")
+
+
+def subheader(text: str) -> ui.label:
+    return ui.label(text).classes("st-subheader")
+
+
+def divider() -> None:
+    ui.element("div").classes("st-divider")
+
+
+# --------------------------------------------------------------------------------------
+# Page
+# --------------------------------------------------------------------------------------
+class SwingTracePage:
+    def __init__(self, client: Client):
+        self.client = client
+        self.job: dict | None = None
+        self.upload: Upload | None = None
+        self.upload_error: str | None = None
+        self.method = "compressed"
+        self.image_size = 640
+        self.scope = "follow"
+        self.before = DEFAULT_TRAIL_STYLE.before
+        self.after = DEFAULT_TRAIL_STYLE.after
+        self.thickness = DEFAULT_TRAIL_STYLE.thickness
+        self.auto_export = True
+        self.show_trail = True
+        self.busy: str | None = None  # "tracking" or "export"
+        self.progress = Progress()
+        self.tracking_message: tuple[str, str] | None = None
+        self.export_message: tuple[str, str] | None = None
+        self.render_seq = 0
+
+    # ---------- helpers ----------
+    @property
+    def style(self) -> TrailStyle:
+        return TrailStyle(self.before, self.after, int(self.thickness))
+
+    @property
+    def style_key(self):
+        return (self.before, self.after, int(self.thickness))
+
+    def alive(self) -> bool:
+        return self.client.id in Client.instances
+
+    def refresh_all(self) -> None:
+        if not self.alive():
+            return
+        self.upload_status.refresh()
+        self.track_area.refresh()
+        self.job_header.refresh()
+        self.job_controls.refresh()
+        self.export_area.refresh()
+        self.sync_job_visibility()
+
+    def sync_job_visibility(self) -> None:
+        job = self.job
+        self.job_container.set_visibility(job is not None)
+        if job is not None:
+            frames = job["info"].frames
+            self.slider_expansion.set_visibility(frames > 1)
+            self.slider.props(f"max={max(frames, 2)}")
+            if self.slider.value != job["frame"]:
+                self.slider.value = job["frame"]
+
+    # ---------- layout ----------
+    def build(self) -> None:
+        ui.add_head_html(STYLE)
+        ui.add_body_html(SCRIPT)
+        ui.on("swingtrace_review", self.on_review_event)
+        ui.on("swingtrace_transfer", self.on_transfer)
+        with ui.column().classes("st-main"):
+            ui.label("SwingTrace クラブヘッド追跡").classes("st-title")
+            caption("スイング動画を選択 → 自動追跡 → MP4を保存")
+
+            subheader("動画を選択")
+            ui.label("動画の取り込み方法").classes("text-sm")
+            ui.radio(METHODS, value=self.method, on_change=self.on_method).props("inline")
+            self.upload_area()
+            self.upload_status()
+            ui.label("追跡モード").classes("text-sm")
+            ui.radio({640: "標準", 480: "高速"}, value=self.image_size,
+                     on_change=lambda e: setattr(self, "image_size", e.value)).props("inline")
+            caption("高速は処理が速い代わりに、小さく写ったヘッドを見落としやすくなります。"
+                    "ヘッドがぼける場合は、明るい場所で60 fpsで撮影すると検出しやすくなります。")
+            ui.label("軌道の描画範囲").classes("text-sm")
+            self.scope_radio = ui.radio(
+                {"stop": "体に隠れるまで", "follow": "隠れた区間も補完してフォローまで"},
+                value=self.scope, on_change=self.on_scope).props("inline")
+            with ui.expansion("軌道線の色と太さ"):
+                with ui.row().classes("w-full no-wrap"):
+                    self.before_input = ui.color_input("切り替え前の色", value=self.before,
+                                                       on_change=self.on_style).classes("w-1/2")
+                    self.after_input = ui.color_input("切り替え後の色", value=self.after,
+                                                      on_change=self.on_style).classes("w-1/2")
+                ui.label("線の太さ（短辺1080px換算）").classes("text-sm")
+                self.thickness_slider = ui.slider(min=1, max=16, step=1, value=self.thickness) \
+                    .props("label-always")
+                self.thickness_slider.on("change", self.on_style)
+            ui.checkbox("解析後に軌道付きMP4も自動で作成", value=self.auto_export,
+                        on_change=lambda e: setattr(self, "auto_export", e.value))
+            self.track_area()
+
+            self.job_container = ui.column().classes("w-full gap-3")
+            with self.job_container:
+                divider()
+                self.job_header()
+                ui.html(REVIEW_HTML).classes("w-full")
+                self.slider_expansion = ui.expansion("プレビューの下でコマを調整")
+                with self.slider_expansion:
+                    ui.label("コマ番号").classes("text-sm")
+                    self.slider = ui.slider(min=1, max=2, step=1, value=1).props("label-always")
+                    self.slider.on("change", self.on_slider)
+                self.job_controls()
+                self.export_area()
+        ui.timer(0.25, self.poll_progress)
+        self.sync_job_visibility()
+
+    @ui.refreshable_method
+    def upload_area(self) -> None:
+        if self.method == "compressed":
+            caption(f"端末内で長辺最大{COMPRESSED_MAX_SIDE:,} px・最大{MOBILE_MAX_FPS} fpsに変換し、"
+                    f"縮小版を送信します。動画は{MAX_UPLOAD_MB} MB・{MOBILE_MAX_SECONDS}秒までです。"
+                    "軌道付きMP4も縮小版の解像度で保存します。")
+            ui.element("div").classes("st-picker-root w-full")
+        elif self.method == "mobile":
+            ui.element("div").classes("st-picker-root w-full")
+            caption(f"上限{MAX_UPLOAD_MB} MB・{MOBILE_MAX_SECONDS}秒。"
+                    f"解析用の映像は長辺{MOBILE_MAX_SIDE:,} px・最大{MOBILE_MAX_FPS} fpsです。")
+        else:
+            ui.upload(label="動画を選択", auto_upload=True, max_files=1,
+                      max_file_size=MAX_UPLOAD_MB * 1024 * 1024, on_upload=self.on_upload,
+                      on_rejected=lambda: self.set_upload_error(
+                          f"動画の容量が上限を超えています。{MAX_UPLOAD_MB} MB以下に短くして選び直してください。"),
+                      ).props("flat bordered color=primary text-color=dark").classes("w-full")
+            caption(f"上限{MAX_UPLOAD_MB} MB・{MAX_SECONDS}秒・{MAX_FRAMES:,}コマ。"
+                    "ファイル名が出ない場合は「Android向け（分割送信）」を選んでください。")
+
+    @ui.refreshable_method
+    def upload_status(self) -> None:
+        if self.upload_error:
+            message("error", self.upload_error)
+        elif self.upload is not None:
+            message("success", f"動画を受け取りました（{self.upload.size / (1024 * 1024):.1f} MB）。"
+                               "「自動追跡する」を押してください。")
+
+    def mount_picker(self) -> None:
+        if self.method not in ("compressed", "mobile") or not self.alive():
+            return
+        options = {
+            "compress": self.method == "compressed", "kind": self.method, "limitMb": MAX_UPLOAD_MB,
+            "chunk": CHUNK_BYTES, "maxSide": COMPRESSED_MAX_SIDE, "maxFps": MOBILE_MAX_FPS,
+            "encodeSeconds": MOBILE_MAX_SECONDS + 1, "afterSend": "。下の「自動追跡する」を押してください。",
+        }
+        ui.run_javascript(f"window.SwingTrace.mountPicker({json.dumps(options)})")
+
+    @ui.refreshable_method
+    def track_area(self) -> None:
+        if self.tracking_message:
+            message(*self.tracking_message)
+        ui.button("自動追跡する", on_click=self.on_track).props("color=primary unelevated") \
+            .set_enabled(self.upload is not None and self.upload_error is None and self.busy is None)
+        if self.busy == "tracking":
+            ui.button("中止", on_click=self.progress.cancel.set).props("outline") \
+                .tooltip("動画の読み込み中・自動追跡中のどちらでも止められます。")
+            self.progress_label = caption(self.progress.text)
+            self.progress_bar = ui.linear_progress(value=0, show_value=False).props("color=primary")
+
+    @ui.refreshable_method
+    def job_header(self) -> None:
+        job = self.job
+        if job is None:
+            return
+        info = job["info"]
+        d = derive(job, self.scope)
+        subheader("軌道のプレビュー")
+        tracking_seconds = job.get("tracking_seconds")
+        tracking_time = f" · 追跡時間 {tracking_seconds:.1f}秒" if tracking_seconds is not None else ""
+        caption(f"{job['filename']} · {info.frames:,}コマ · {info.fps:g} fps{tracking_time}")
+        caption(f"ヘッド直接検出 {d.direct:,} · シャフト推定・補間 {d.estimated:,} · "
+                f"曲線で補間 {d.auto_filled:,} · 未検出 {d.missing:,}")
+        if not d.has_tracking:
+            hint = "標準モードで再解析してください。" if job.get("image_size", 640) < 640 else ""
+            message("warning", f"クラブヘッドの位置を特定できませんでした。{hint}")
+        ui.checkbox("確認画像に軌道を表示", value=self.show_trail, on_change=self.on_show_trail)
+        if self.show_trail and d.end < 0 and d.has_tracking:
+            caption("描画終了点を設定するまでは、確認画像に検出済みの軌道を表示します。")
+        ui.checkbox("シャフトプレーンを表示（P1〜最後）", value=bool(job.get("shaft_enabled")),
+                    on_change=self.on_shaft_enabled)
+        if job.get("shaft_enabled"):
+            index = job["frame"] - 1
+            shaft_start = job.get("shaft_start", 0)
+            edit_shaft = index == shaft_start
+            with ui.row().classes("w-full no-wrap"):
+                ui.button("このコマをP1に設定", on_click=lambda: self.set_p1(index)) \
+                    .classes("flex-1").set_enabled(not edit_shaft)
+                ui.button("P1へ移動", on_click=lambda: self.go_to(shaft_start + 1)) \
+                    .classes("flex-1").set_enabled(not edit_shaft)
+            caption(f"P1は {shaft_start + 1:,} コマ目。P1のプレビューで、2つの丸または白い線をドラッグして調整します。")
+
+    @ui.refreshable_method
+    def job_controls(self) -> None:
+        job = self.job
+        if job is None:
+            return
+        info = job["info"]
+        d = derive(job, self.scope)
+        index = job["frame"] - 1
+        if d.end < 0 and d.has_tracking:
+            message("info", "ヘッドが体に隠れる位置を特定できませんでした。"
+                            "フォローまで補間してMP4を作成するか、プレビューで終了コマを選べます。")
+            ui.button("フォローまで補間してMP4を作成", on_click=self.request_follow_export).classes("w-full")
+        ui.button("このコマで描画終了", on_click=self.set_end).classes("w-full")
+        caption(f"{index + 1:,} / {info.frames:,} コマ · {index / info.fps:.3f}秒 · "
+                f"{STATUS[self.review_sample(d, index).source]}")
+
+        subheader("軌道の色と描画範囲")
+        if d.split is None:
+            caption("切り替え点を指定すると、そこから後半の色に変わります。")
+        else:
+            caption(f"色の切り替え　{d.split + 1:,}コマ目（{d.split / info.fps:.2f}秒）"
+                    f"{' ・ 自動候補' if job.get('split') is None else ''}")
+        if d.include_follow and d.suggestion.occlusion_found and d.last_seen <= d.suggestion.end:
+            caption("ヘッドが再び見えるコマを検出できた場合に、フォローまで描画します。")
+        if d.end >= 0:
+            end_label = " ・ 手動指定" if d.manual_end is not None else (
+                " ・ 最後の検出点" if d.include_follow else " ・ 隠れる直前の自動候補"
+            )
+            caption(f"描画終了　{d.end + 1:,}コマ目（{d.end / info.fps:.2f}秒）{end_label}")
+        ui.button("このコマで色を切り替える", on_click=self.set_split).classes("w-full") \
+            .set_enabled(index < d.end)
+
+    @ui.refreshable_method
+    def export_area(self) -> None:
+        job = self.job
+        if job is None:
+            return
+        d = derive(job, self.scope)
+        divider()
+        subheader("軌道付き動画")
+        caption("描画範囲内の未検出区間は前後の動きから推定します。描画終了後も軌道を表示したまま再生します。")
+        if d.missing:
+            caption(f"描画範囲内に補間できなかったコマが {d.missing:,} 枚あります。")
+        ui.button("軌道付きMP4を作成", on_click=lambda: self.export(requested=True)) \
+            .props("color=primary unelevated").set_enabled(d.can_export and self.busy is None)
+        if self.export_message:
+            message(*self.export_message)
+        if self.busy == "export":
+            ui.button("MP4の作成を中止", on_click=self.progress.cancel.set).props("outline")
+            self.progress_label = caption(self.progress.text)
+            self.progress_bar = ui.linear_progress(value=0, show_value=False).props("color=primary")
+        if job.get("style_changed") and job["export"] is None:
+            caption("現在の色と太さで保存するには「軌道付きMP4を作成」を押してください。")
+        if job.get("shaft_changed") and job["export"] is None:
+            caption("シャフトプレーンの設定を保存動画に反映するには「軌道付きMP4を作成」を押してください。")
+        if job["export"] is not None and job["export"].is_file():
+            version = job["export"].stat().st_mtime_ns
+            url = f"{MEDIA_URL}/{job['id']}/swingtrace.mp4?v={version}"
+            ui.video(url).classes("w-full").style("max-height: 80vh")
+            ui.element("div").classes("st-share-root w-full")
+            ui.run_javascript(f"window.SwingTrace.mountShare({json.dumps({'url': url, 'name': job['filename']})})")
+            ui.button("軌道付きMP4を保存", on_click=lambda: ui.download(url, job["filename"]))
+            caption("iPhoneでは「軌道付きMP4を保存」でファイルアプリの「ダウンロード」にMP4で保存されます。"
+                    "写真アプリに入れる場合は上の共有メニューのボタンを使うか、"
+                    "ファイルアプリでMP4を開いて共有から「ビデオを保存」を選んでください。")
+
+    # ---------- preview ----------
+    @staticmethod
+    def review_sample(d, index: int):
+        current = d.path[index]
+        preview_path = d.render_path if d.end >= 0 else d.path
+        return preview_path[index] if current.source == "missing" else current
+
+    async def update_preview(self) -> None:
+        job = self.job
+        if job is None or not self.alive():
+            return
+        self.render_seq += 1
+        seq = self.render_seq
+        info = job["info"]
+        d = derive(job, self.scope)
+        index = job["frame"] - 1
+        preview_end = d.end if d.end >= 0 else d.last_seen
+        preview_path = d.render_path if d.end >= 0 else d.path
+        shaft_plane = None
+        edit_shaft = False
+        if job.get("shaft_enabled"):
+            shaft_start = job.get("shaft_start", 0)
+            shaft_plane = ShaftPlane(shaft_start, job.get("shaft_points", DEFAULT_SHAFT_POINTS))
+            edit_shaft = index == shaft_start
+        # Keep the line visible when the review image is reduced to phone width.
+        style = self.style
+        preview_style = TrailStyle(style.before, style.after, style.thickness + 4)
+        args = {
+            "frame": index + 1, "total_frames": info.frames, "ack": job.get("review_ack"),
+            "shaft_points": shaft_plane.points if edit_shaft else None,
+            "shaft_extension": SHAFT_EXTENSION, "aspect": info.width / info.height, "image": None,
+        }
         try:
-            new_job = start_job(upload, image_size, compressed=compressed)
-        except Exception as error:
-            st.error(f"自動追跡を開始または完了できませんでした。{error}")
+            jpeg = await run.io_bound(
+                preview_jpeg, job["source"], preview_path, index, self.show_trail,
+                split=d.split, end=preview_end, review_sample=self.review_sample(d, index),
+                style=preview_style, shaft_plane=None if edit_shaft else shaft_plane,
+            )
+        except RuntimeError as error:
+            ui.notify(str(error), type="negative")
         else:
-            if loaded is not None:
-                discard_job(loaded)
-            new_job["auto_export_pending"] = auto_export
-            new_job["drawing_scope"] = scope
-            new_job["trail_style"] = style_key
-            st.session_state.job = new_job
-            st.query_params["job"] = new_job["id"]
-            save_job(new_job)
+            args["image"] = b64encode(jpeg).decode("ascii")
+        if seq != self.render_seq or not self.alive() or self.job is not job:
+            return  # A newer preview was requested meanwhile.
+        ui.run_javascript(f"window.SwingTrace.render({json.dumps(args)})")
 
-job = st.session_state.get("job")
-if job is None:
-    st.stop()
+    async def after_change(self, *, preview: bool = True, frame_only: bool = False) -> None:
+        """Refresh the page after an edit, save the state and start any pending export."""
+        job = self.job
+        if job is not None:
+            save_job(job)
+        if frame_only:
+            # Seeking only changes the frame-dependent controls; the exported video stays as is.
+            if self.alive():
+                self.job_header.refresh()
+                self.job_controls.refresh()
+                self.sync_job_visibility()
+        else:
+            self.refresh_all()
+        if preview:
+            await self.update_preview()
+        await self.maybe_export()
 
-info = job["info"]
-path = estimate_path(job["detections"], job.get("corrections", {}), info.fps, info.width, info.height)
-suggestion = estimate_timing(path, info.fps, info.height)
-if job.get("drawing_scope", "stop") != scope:
-    invalidate_export(job)
-    job["drawing_scope"] = scope
-    job["auto_export_pending"] = auto_export
+    # ---------- events: upload ----------
+    def set_upload_error(self, text: str | None) -> None:
+        self.upload_error = text
+        self.upload = None
+        self.upload_status.refresh()
+        self.track_area.refresh()
 
-if job.get("trail_style") != style_key:
-    old_style = job.get("trail_style")
-    job["trail_style"] = style_key
-    if old_style is not None:
+    async def on_method(self, e) -> None:
+        self.method = e.value
+        self.upload = None
+        self.upload_error = None
+        self.upload_area.refresh()
+        self.upload_status.refresh()
+        self.track_area.refresh()
+        self.mount_picker()
+
+    async def on_upload(self, e) -> None:
+        directory = UPLOADS_ROOT / uuid4().hex
+        directory.mkdir(parents=True)
+        target = directory / "video"
+
+        def save() -> int:
+            with target.open("wb") as output:
+                copyfileobj(e.content, output)
+            return target.stat().st_size
+
+        size = await run.io_bound(save)
+        if size == 0:
+            self.set_upload_error("動画が空です。端末に保存した動画を選び直してください。")
+            return
+        self.upload = Upload(e.name or "swing.mp4", size, target, "normal")
+        self.upload_error = None
+        self.upload_status.refresh()
+        self.track_area.refresh()
+
+    def on_transfer(self, e) -> None:
+        data = e.args if isinstance(e.args, dict) else {}
+        transfer_id, kind = data.get("id"), data.get("kind")
+        with TRANSFERS_LOCK:
+            state = TRANSFERS.get(transfer_id) if isinstance(transfer_id, str) else None
+        if state is None or kind != self.method or state["received"] != state["size"]:
+            return
+        self.upload = Upload(state["name"], state["size"], state["path"], kind)
+        self.upload_error = None
+        self.upload_status.refresh()
+        self.track_area.refresh()
+
+    # ---------- events: settings ----------
+    async def on_scope(self, e) -> None:
+        self.scope = e.value
+        job = self.job
+        if job is not None and job.get("drawing_scope", "stop") != self.scope:
+            invalidate_export(job)
+            job["drawing_scope"] = self.scope
+            job["auto_export_pending"] = self.auto_export
+            await self.after_change()
+
+    async def on_style(self, _=None) -> None:
+        self.before = self.before_input.value or self.before
+        self.after = self.after_input.value or self.after
+        self.thickness = int(self.thickness_slider.value)
+        job = self.job
+        if job is None or job.get("trail_style") == self.style_key:
+            return
+        old_style = job.get("trail_style")
+        job["trail_style"] = self.style_key
+        if old_style is not None:
+            invalidate_export(job)
+            if not job.get("auto_export_pending"):
+                job["style_changed"] = True
+        await self.after_change()
+
+    async def on_show_trail(self, e) -> None:
+        self.show_trail = e.value
+        self.job_header.refresh()
+        await self.update_preview()
+
+    async def on_shaft_enabled(self, e) -> None:
+        job = self.job
+        if job is None:
+            return
+        job["shaft_enabled"] = bool(e.value)
+        change_shaft_plane(job)
+        await self.after_change()
+
+    async def set_p1(self, index: int) -> None:
+        if self.job is not None:
+            change_shaft_plane(self.job, index)
+            await self.after_change()
+
+    async def go_to(self, frame: int) -> None:
+        job = self.job
+        if job is None or not 1 <= frame <= job["info"].frames:
+            return
+        job["frame"] = frame
+        await self.after_change(frame_only=True)
+
+    async def on_slider(self, e) -> None:
+        value = e.args if isinstance(e.args, (int, float)) else self.slider.value
+        await self.go_to(int(value))
+
+    async def set_end(self) -> None:
+        job = self.job
+        if job is None:
+            return
+        d = derive(job, self.scope)
+        job[d.end_key] = job["frame"] - 1
         invalidate_export(job)
-        if not job.get("auto_export_pending"):
-            job["style_changed"] = True
+        job["auto_export_pending"] = self.auto_export
+        await self.after_change()
 
-include_follow = scope == "follow"
-end_key = "follow_end" if include_follow else "end"
-last_seen = next((i for i in reversed(range(len(path))) if path[i].point is not None), suggestion.end)
-default_end = last_seen
-if not include_follow:
-    default_end = suggestion.end if suggestion.occlusion_found else -1
-manual_end = job.get(end_key)
-end = default_end if manual_end is None else manual_end
-render_path = render_trajectory(
-    path, info.fps, info.width, info.height, end,
-    occlusion_end=suggestion.end if include_follow and suggestion.occlusion_found else None,
-)
-split = job.get("split")
-split = suggestion.split if split is None else split
-split = split if split is not None and split <= end else None
-frame_key = f"frame_{job['id']}"
-index = st.session_state.get(frame_key, 1) - 1
-current = path[index]
-has_tracking = any(sample.point is not None for sample in path)
-preview_end = end if end >= 0 else last_seen
-preview_path = render_path if end >= 0 else path
-review_sample = preview_path[index] if current.source == "missing" else current
-st.divider()
-st.subheader("軌道のプレビュー")
-tracking_seconds = job.get("tracking_seconds")
-tracking_time = f" · 追跡時間 {tracking_seconds:.1f}秒" if tracking_seconds is not None else ""
-st.caption(f"{job['filename']} · {info.frames:,}コマ · {info.fps:g} fps{tracking_time}")
-direct = sum(sample.source == "head" for sample in path)
-estimated = sum(sample.source in ("shaft", "interpolated") for sample in path)
-missing = sum(sample.source == "missing" for sample in render_path[:end + 1])
-auto_filled = sum(before.point is None and after.point is not None
-                  for before, after in zip(path[:end + 1], render_path[:end + 1]))
-st.caption(f"ヘッド直接検出 {direct:,} · シャフト推定・補間 {estimated:,} · 曲線で補間 {auto_filled:,} · 未検出 {missing:,}")
-if not has_tracking:
-    hint = "標準モードで再解析してください。" if job.get("image_size", 640) < 640 else ""
-    st.warning(f"クラブヘッドの位置を特定できませんでした。{hint}")
+    async def set_split(self) -> None:
+        job = self.job
+        if job is None:
+            return
+        job["split"] = job["frame"] - 1
+        invalidate_export(job)
+        await self.after_change()
 
-show_trail = st.checkbox("確認画像に軌道を表示", value=True, key="review_show_trail")
-if show_trail and end < 0 and has_tracking:
-    st.caption("描画終了点を設定するまでは、確認画像に検出済みの軌道を表示します。")
-shaft_enabled = st.checkbox("シャフトプレーンを表示（P1〜最後）", key=f"shaft_enabled_{job['id']}",
-                            on_change=change_shaft_plane, args=(job,))
-shaft_plane = None
-edit_shaft = False
-if shaft_enabled:
-    shaft_start = job.get("shaft_start", 0)
-    shaft_plane = ShaftPlane(shaft_start, job.get("shaft_points", DEFAULT_SHAFT_POINTS))
-    edit_shaft = index == shaft_start
-    p1_controls = st.columns(2)
-    p1_controls[0].button("このコマをP1に設定", disabled=edit_shaft, width="stretch",
-                          on_click=change_shaft_plane, args=(job, index))
-    p1_controls[1].button("P1へ移動", disabled=edit_shaft, width="stretch",
-                          on_click=move_to, args=(frame_key, shaft_start + 1))
-    st.caption(f"P1は {shaft_start + 1:,} コマ目。P1のプレビューで、2つの丸または白い線をドラッグして調整します。")
-# Keep the line visible when the review image is reduced to phone width.
-preview_style = TrailStyle(style.before, style.after, style.thickness + 4)
-try:
-    jpeg = preview_jpeg(job["source"], preview_path, index, show_trail,
-                        split=split, end=preview_end, review_sample=review_sample, style=preview_style,
-                        shaft_plane=None if edit_shaft else shaft_plane)
-except RuntimeError as error:
-    st.error(str(error))
-else:
-    click_frame(
-        image=b64encode(jpeg).decode("ascii"),
-        frame=index + 1, total_frames=info.frames, ack=job.get("review_ack"),
-        shaft_points=shaft_plane.points if edit_shaft else None, shaft_extension=SHAFT_EXTENSION,
-        aspect=info.width / info.height, key=f"click_{job['id']}", on_change=apply_review_event,
-    )
+    async def request_follow_export(self) -> None:
+        job = self.job
+        if job is None:
+            return
+        job["follow_export_requested"] = True
+        if self.scope != "follow":
+            self.scope_radio.value = "follow"  # Runs on_scope, which also refreshes and exports.
+        else:
+            await self.after_change()
 
-if info.frames > 1:
-    slider_key = f"review_slider_{job['id']}"
-    if st.session_state.get(slider_key) != index + 1:
-        st.session_state[slider_key] = index + 1
-    with st.expander("プレビューの下でコマを調整"):
-        st.slider(
-            "コマ番号", 1, info.frames, key=slider_key,
-            on_change=lambda: move_to(frame_key, st.session_state[slider_key]),
-        )
+    async def on_review_event(self, e) -> None:
+        job = self.job
+        event = e.args
+        if job is None or not isinstance(event, dict) or not isinstance(event.get("id"), str):
+            return
+        kind = event.get("kind")
+        if kind not in ("seek", "shaft"):
+            return
+        job["review_ack"] = event["id"]
+        position = event.get("frame")
+        if type(position) is not int or not 1 <= position <= job["info"].frames:
+            await self.update_preview()
+            return
+        if kind == "seek":
+            job["frame"] = position
+            await self.after_change(frame_only=True)
+            return
+        if (not job.get("shaft_enabled") or position != job.get("shaft_start", 0) + 1 or
+                position != job["frame"]):
+            await self.update_preview()
+            return
+        points = event.get("points")
+        if not isinstance(points, list) or len(points) != 2 or not all(
+            isinstance(point, list) and len(point) == 2 and
+            all(type(value) in (int, float) and 0 <= value <= 1 for value in point)
+            for point in points
+        ):
+            await self.update_preview()
+            return
+        updated = (tuple(points[0]), tuple(points[1]))
+        if updated != job.get("shaft_points", DEFAULT_SHAFT_POINTS):
+            job["shaft_points"] = updated
+            change_shaft_plane(job)
+        await self.after_change()
 
-if end < 0 and has_tracking:
-    st.info("ヘッドが体に隠れる位置を特定できませんでした。フォローまで補間してMP4を作成するか、プレビューで終了コマを選べます。")
-    st.button("フォローまで補間してMP4を作成", on_click=request_follow_export, width="stretch")
-if st.button("このコマで描画終了", width="stretch"):
-    job[end_key] = index
-    invalidate_export(job)
-    job["auto_export_pending"] = auto_export
-    st.rerun()
+    # ---------- long running work ----------
+    def poll_progress(self) -> None:
+        if self.busy is None:
+            return
+        try:
+            self.progress_label.set_text(self.progress.text)
+            if self.progress.value is None:
+                self.progress_bar.props("indeterminate")
+            else:
+                self.progress_bar.props(remove="indeterminate")
+                self.progress_bar.set_value(self.progress.value)
+        except (AttributeError, RuntimeError):
+            pass
 
-st.caption(f"{index + 1:,} / {info.frames:,} コマ · {index / info.fps:.3f}秒 · {STATUS[review_sample.source]}")
+    async def on_track(self) -> None:
+        upload = self.upload
+        if upload is None or self.busy is not None:
+            return
+        self.busy = "tracking"
+        self.progress = Progress(text="動画を読み込んでいます…")
+        self.tracking_message = None
+        self.refresh_all()
+        image_size = self.image_size
+        try:
+            new_job = await run.io_bound(start_job, upload, image_size, self.progress)
+        except Cancelled:
+            self.tracking_message = ("info", "自動追跡を中止しました。")
+            new_job = None
+        except Exception as error:
+            self.tracking_message = ("error", f"自動追跡を開始または完了できませんでした。{error}")
+            new_job = None
+        finally:
+            self.busy = None
+        if not self.alive():
+            return
+        if new_job is not None:
+            if self.job is not None:
+                discard_job(self.job)
+            new_job["auto_export_pending"] = self.auto_export
+            new_job["drawing_scope"] = self.scope
+            new_job["trail_style"] = self.style_key
+            self.job = new_job
+            ui.run_javascript(f"history.replaceState(null, '', '?job={new_job['id']}')")
+        await self.after_change()
 
-st.subheader("軌道の色と描画範囲")
-if split is None:
-    st.caption("切り替え点を指定すると、そこから後半の色に変わります。")
-else:
-    st.caption(f"色の切り替え　{split + 1:,}コマ目（{split / info.fps:.2f}秒）"
-               f"{' ・ 自動候補' if job.get('split') is None else ''}")
-if include_follow and suggestion.occlusion_found and last_seen <= suggestion.end:
-    st.caption("ヘッドが再び見えるコマを検出できた場合に、フォローまで描画します。")
-if end >= 0:
-    end_label = " ・ 手動指定" if manual_end is not None else (
-        " ・ 最後の検出点" if include_follow else " ・ 隠れる直前の自動候補"
-    )
-    st.caption(f"描画終了　{end + 1:,}コマ目（{end / info.fps:.2f}秒）{end_label}")
-if st.button("このコマで色を切り替える", disabled=index >= end, width="stretch"):
-    job["split"] = index
-    invalidate_export(job)
-    st.rerun()
+    async def maybe_export(self) -> None:
+        await self.export(requested=False)
 
-save_job(job)
-st.divider()
-st.subheader("軌道付き動画")
-st.caption("描画範囲内の未検出区間は前後の動きから推定します。描画終了後も軌道を表示したまま再生します。")
-if missing:
-    st.caption(f"描画範囲内に補間できなかったコマが {missing:,} 枚あります。")
-can_export = end >= 0 and any(p.point is not None for p in render_path[:end + 1])
-requested = st.button("軌道付きMP4を作成", type="primary", disabled=not can_export)
-auto_requested = can_export and job.pop("auto_export_pending", False)
-follow_requested = job.pop("follow_export_requested", False)
-if st.session_state.pop("export_cancelled", False):
-    st.info("MP4の作成を中止しました。")
-if can_export and (auto_requested or requested or follow_requested):
-    target = job["source"].with_name("swingtrace.mp4")
-    st.button("MP4の作成を中止", key="cancel_export", on_click=cancel_export)
-    progress = st.progress(0, text="軌道付き動画を書き出しています…")
-    try:
-        export_video(
-            job["source"], info, render_path, target,
-            lambda done, total: progress.progress(done / total, text=f"MP4作成中 · {done:,} / {total:,} コマ"),
-            split=split, end=end, style=style, shaft_plane=shaft_plane,
-        )
-        job["export"] = target
-        job.pop("style_changed", None)
-        job.pop("shaft_changed", None)
-    except Exception as error:
-        st.error(f"MP4を作成できませんでした。{error}")
-    finally:
-        progress.empty()
-if job.get("style_changed") and job["export"] is None:
-    st.caption("現在の色と太さで保存するには「軌道付きMP4を作成」を押してください。")
-if job.get("shaft_changed") and job["export"] is None:
-    st.caption("シャフトプレーンの設定を保存動画に反映するには「軌道付きMP4を作成」を押してください。")
-if job["export"] is not None:
-    st.video(str(job["export"]), format="video/mp4")
-    share_video(key=f"share_{job['id']}_{job['export'].stat().st_mtime_ns}",
-                data={"name": job["filename"]})
-    with job["export"].open("rb") as finished:
-        st.download_button("軌道付きMP4を保存", finished, file_name=job["filename"],
-                           mime="video/mp4", on_click="ignore")
-    st.caption("iPhoneでは「軌道付きMP4を保存」でファイルアプリの「ダウンロード」にMP4で保存されます。"
-               "写真アプリに入れる場合は上の共有メニューのボタンを使うか、ファイルアプリでMP4を開いて共有から「ビデオを保存」を選んでください。")
-save_job(job)
+    async def export(self, *, requested: bool) -> None:
+        job = self.job
+        if job is None or self.busy is not None:
+            return
+        d = derive(job, self.scope)
+        auto_requested = d.can_export and job.pop("auto_export_pending", False)
+        follow_requested = job.pop("follow_export_requested", False)
+        if not (d.can_export and (auto_requested or requested or follow_requested)):
+            return
+        self.busy = "export"
+        self.progress = Progress(text="軌道付き動画を書き出しています…", value=0.0)
+        self.export_message = None
+        self.refresh_all()
+        target = job["source"].with_name("swingtrace.mp4")
+        progress = self.progress
+        shaft_plane = None
+        if job.get("shaft_enabled"):
+            shaft_plane = ShaftPlane(job.get("shaft_start", 0), job.get("shaft_points", DEFAULT_SHAFT_POINTS))
+
+        def step(done: int, total: int) -> None:
+            progress.value = done / total
+            progress.text = f"MP4作成中 · {done:,} / {total:,} コマ"
+            progress.check()
+
+        try:
+            await run.io_bound(export_video, job["source"], job["info"], d.render_path, target, step,
+                               split=d.split, end=d.end, style=self.style, shaft_plane=shaft_plane)
+            job["export"] = target
+            job.pop("style_changed", None)
+            job.pop("shaft_changed", None)
+        except Cancelled:
+            self.export_message = ("info", "MP4の作成を中止しました。")
+        except Exception as error:
+            self.export_message = ("error", f"MP4を作成できませんでした。{error}")
+        finally:
+            self.busy = None
+        save_job(job)
+        self.refresh_all()
+
+    # ---------- startup ----------
+    async def start(self, job_id: str | None) -> None:
+        try:
+            await self.client.connected(timeout=60)
+        except TimeoutError:
+            return
+        self.mount_picker()
+        if job_id is None:
+            return
+        restored = restore_job(job_id)
+        if restored is None:
+            ui.run_javascript("history.replaceState(null, '', location.pathname)")
+            self.tracking_message = ("info", "前回の編集データは保存期間（24時間）を過ぎたか、"
+                                             "サーバーの再起動で消えたため復元できませんでした。")
+            self.track_area.refresh()
+            return
+        self.job = restored
+        if restored.get("drawing_scope") in ("stop", "follow"):
+            self.scope = restored["drawing_scope"]
+            self.scope_radio.set_value(self.scope)
+        if "trail_style" in restored:
+            self.before, self.after, self.thickness = restored["trail_style"]
+            self.before_input.set_value(self.before)
+            self.after_input.set_value(self.after)
+            self.thickness_slider.set_value(self.thickness)
+        ui.notify("編集中のデータを復元しました")
+        await self.after_change()
+
+
+@ui.page("/")
+async def index(client: Client, job: str | None = None) -> None:
+    ui.dark_mode(True)
+    ui.colors(primary="#68E5BD", dark="#172a30", dark_page="#101c21")
+    page = SwingTracePage(client)
+    page.build()
+    await page.start(job)
+
+
+if __name__ in {"__main__", "__mp_main__"}:
+    ui.run(host="0.0.0.0", port=7860, title="SwingTrace クラブヘッド追跡", favicon="⛳",
+           dark=True, reload=False, show=False, reconnect_timeout=60)

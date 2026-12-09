@@ -1,13 +1,24 @@
+---
+title: SwingTrace クラブヘッド追跡
+emoji: ⛳
+colorFrom: green
+colorTo: gray
+sdk: docker
+app_port: 7860
+pinned: false
+license: agpl-3.0
+---
+
 # SwingTrace クラブヘッド追跡 試験版
 
-学習済みの SwingTrace（YOLO11m）を使い、1本の動画からクラブヘッドの2D軌道を作る Streamlit アプリです。動画を選んで「自動追跡する」を押すだけで解析が始まります。P1〜P10の指定や最初の位置合わせは不要です。
+学習済みの SwingTrace（YOLO11m）を使い、1本の動画からクラブヘッドの2D軌道を作る Webアプリです（NiceGUI 製）。動画を選んで「自動追跡する」を押すだけで解析が始まります。P1〜P10の指定や最初の位置合わせは不要です。
 
-## GitHub と Streamlit Community Cloud
+## Hugging Face Spaces で動かす
 
-1. ZIPを展開し、専用のGitHubリポジトリに中身をアップロードします。リポジトリ直下に `app.py`、`tracking.py`、`video_io.py`、`requirements.txt`、`packages.txt`、`click_frame/index.html` が来るようにフォルダー構成を維持してください。表示される場合は `.streamlit/config.toml` と `.gitignore` も入れてください。
-2. [Streamlit Community Cloud](https://share.streamlit.io/) でアプリを作成し、そのリポジトリとブランチを選び、Main file path に `app.py` を指定します。
-3. Advanced settings で **Python 3.12** を選んで Deploy します。Secrets や API キーの登録は不要です。
-4. 初回の自動追跡時に約40 MBの学習済み重みを公開GitHubから取得します。実行プロセスが保持されている間は、読み込んだモデルを再利用します。
+1. [Hugging Face](https://huggingface.co/new-space) で新しい Space を作成し、SDK に **Docker**（Blank）、ハードウェアに無料の **CPU basic** を選びます。
+2. このリポジトリの中身（`app.py`、`tracking.py`、`trajectory.py`、`video_io.py`、`requirements.txt`、`Dockerfile`、`README.md` など）を Space のリポジトリへそのまま入れます。GitHub から同期する場合も、フォルダー構成は変えないでください。
+3. Space が `Dockerfile` からイメージをビルドし、ポート 7860 でアプリを起動します。この README 先頭の設定（`sdk: docker`、`app_port: 7860`）が Space の設定として読み込まれます。Secrets や API キーの登録は不要です。
+4. ビルド時に約40 MBの学習済み重みを公開GitHubから取得します。取得できなかった場合は、初回の自動追跡時に取得します。
 
 ## 使い方
 
@@ -19,24 +30,24 @@
 6. 編集中の状態はサーバーに24時間保存され、ページを再読み込みしても同じURLなら復元されます（サーバーが再起動した場合は消えます）。
 7. iPhoneでは「軌道付きMP4を保存」でファイルアプリにMP4で保存されます。「写真アプリに保存（共有メニュー）」から「ビデオを保存」を選ぶと写真アプリに入ります。
 
-## Windows 11で起動する場合
+## パソコンで起動する場合
 
-Python 3.12（64ビット）を入れ、展開したフォルダーで PowerShell を開きます。
+Python 3.12（64ビット）を入れ、展開したフォルダーでターミナル（WindowsはPowerShell）を開きます。
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m streamlit run app.py
+.\.venv\Scripts\python.exe app.py
 ```
 
-ブラウザーで `http://localhost:8501` が開きます。WindowsでもFFmpegはPython依存関係から利用します。初回の重みの自動取得に失敗した場合は、[公開重み best.pt](https://raw.githubusercontent.com/nishsm/golf-club-detection-swingtrace/609af10e19bae6741e016c41caa966c6e6124faf/weights/best.pt) をダウンロードし、`app.py` と同じ階層に `weights` フォルダーを作って `weights/best.pt` として配置してください。
+macOS・Linux では `python3.12 -m venv .venv`、`.venv/bin/python -m pip install -r requirements.txt`、`.venv/bin/python app.py` の順に実行します。ブラウザーで `http://localhost:7860` を開いてください。Docker が使える場合は `docker build -t swingtrace .` と `docker run -p 7860:7860 swingtrace` でも起動できます。FFmpegはPython依存関係から利用します。初回の重みの自動取得に失敗した場合は、[公開重み best.pt](https://raw.githubusercontent.com/nishsm/golf-club-detection-swingtrace/609af10e19bae6741e016c41caa966c6e6124faf/weights/best.pt) をダウンロードし、`app.py` と同じ階層に `weights` フォルダーを作って `weights/best.pt` として配置してください。
 
 ## 動画と軌道について
 
 - 動画は100 MB、30秒、1,800コマまでです。240 fpsなら約7.5秒分です。CPUでコマごとに推論するため、最初は短いクリップでお試しください。追跡モードは「標準」と「高速」の2つで、高速モードはAIの入力画像を小さくします。
 - 動画は回転情報を反映して読み込み、長辺が1,920 pxを超える場合は縮小します。可変フレームレートの動画は固定フレームレートに変換して、確認画面と保存動画のコマ番号をそろえます。
 - ヘッドの直接検出を優先し、短い欠損はシャフト検出や前後の位置で補います。位置を埋められない区間は線が途切れます。要確認の印がないコマも、画像で位置を確認して修正できます。
-- 保存形式はH.264のMP4です。元動画の最初の音声トラックがあればAACで保持します。クラウド版では推論と書き出しをアプリのサーバー内で実行します。ローカル版ではPC内で処理します。
+- 保存形式はH.264のMP4です。元動画の最初の音声トラックがあればAACで保持します。クラウド版（Hugging Face Spaces）では推論と書き出しをSpaceのサーバー内で実行します。無料CPUのため、長い動画は時間がかかります。ローカル版ではPC内で処理します。
 
 ## 出典とライセンス
 
