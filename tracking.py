@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
 from pathlib import Path
+import os
 import threading
 import urllib.request
 from zipfile import is_zipfile
@@ -73,8 +74,13 @@ class Detector:
         from ultralytics import YOLO
         import torch
 
-        if torch.get_num_threads() > 2:
-            torch.set_num_threads(2)
+        # One thread per CPU the container may use (see cpu_limits.py); more only slows down.
+        threads = int(os.environ.get("OMP_NUM_THREADS", "2") or 2)
+        torch.set_num_threads(max(1, threads))
+        try:
+            torch.set_num_interop_threads(1)
+        except RuntimeError:
+            pass  # Already set once in this process.
         self.model = YOLO(str(model_path()), task="detect")
         if [str(self.model.names[i]) for i in range(len(self.model.names))] != ["0", "1", "3"]:
             raise RuntimeError("SwingTraceのクラス構成を確認できません。")
