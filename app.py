@@ -964,15 +964,33 @@ class SwingTracePage:
     def alive(self) -> bool:
         return self.client.id in Client.instances
 
+    # A handler runs in the slot of the element that fired it. When a redraw replaces that
+    # element, ui.notify / ui.run_javascript / ui.download would fail with "The parent element
+    # this slot belongs to has been deleted", so they always go through the client instead.
+    def js(self, code: str) -> None:
+        if self.alive():
+            self.client.run_javascript(code)
+
+    def notify(self, *args, **kwargs) -> None:
+        if self.alive():
+            with self.client:
+                ui.notify(*args, **kwargs)
+
+    def download(self, *args, **kwargs) -> None:
+        if self.alive():
+            with self.client:
+                ui.download(*args, **kwargs)
+
     def refresh_all(self) -> None:
         if not self.alive():
             return
-        self.upload_status.refresh()
-        self.track_area.refresh()
-        self.job_header.refresh()
-        self.job_controls.refresh()
-        self.export_area.refresh()
-        self.sync_job_visibility()
+        with self.client:
+            self.upload_status.refresh()
+            self.track_area.refresh()
+            self.job_header.refresh()
+            self.job_controls.refresh()
+            self.export_area.refresh()
+            self.sync_job_visibility()
 
     def sync_job_visibility(self) -> None:
         job = self.job
@@ -1073,7 +1091,7 @@ class SwingTracePage:
             "chunk": CHUNK_BYTES, "maxSide": COMPRESSED_MAX_SIDE, "maxFps": MOBILE_MAX_FPS,
             "encodeSeconds": MOBILE_MAX_SECONDS + 1, "afterSend": "。下の「自動追跡する」を押してください。",
         }
-        ui.run_javascript(f"window.SwingTrace.mountPicker({json.dumps(options)})")
+        self.js(f"window.SwingTrace.mountPicker({json.dumps(options)})")
 
     @ui.refreshable_method
     def track_area(self) -> None:
@@ -1179,8 +1197,8 @@ class SwingTracePage:
             url = f"{MEDIA_URL}/{job['id']}/swingtrace.mp4?v={version}"
             ui.video(url).classes("w-full").style("max-height: 80vh")
             ui.element("div").classes("st-share-root w-full")
-            ui.run_javascript(f"window.SwingTrace.mountShare({json.dumps({'url': url, 'name': job['filename']})})")
-            ui.button("軌道付きMP4を保存", on_click=lambda: ui.download(url, job["filename"]))
+            self.js(f"window.SwingTrace.mountShare({json.dumps({'url': url, 'name': job['filename']})})")
+            ui.button("軌道付きMP4を保存", on_click=lambda: self.download(url, job["filename"]))
             caption("iPhoneでは「軌道付きMP4を保存」でファイルアプリの「ダウンロード」にMP4で保存されます。"
                     "写真アプリに入れる場合は上の共有メニューのボタンを使うか、"
                     "ファイルアプリでMP4を開いて共有から「ビデオを保存」を選んでください。")
@@ -1224,12 +1242,12 @@ class SwingTracePage:
                 style=preview_style, shaft_plane=None if edit_shaft else shaft_plane,
             )
         except RuntimeError as error:
-            ui.notify(str(error), type="negative")
+            self.notify(str(error), type="negative")
         else:
             args["image"] = b64encode(jpeg).decode("ascii")
         if seq != self.render_seq or not self.alive() or self.job is not job:
             return  # A newer preview was requested meanwhile.
-        ui.run_javascript(f"window.SwingTrace.render({json.dumps(args)})")
+        self.js(f"window.SwingTrace.render({json.dumps(args)})")
 
     async def after_change(self, *, preview: bool = True, frame_only: bool = False) -> None:
         """Refresh the page after an edit, save the state and start any pending export."""
@@ -1239,9 +1257,10 @@ class SwingTracePage:
         if frame_only:
             # Seeking only changes the frame-dependent controls; the exported video stays as is.
             if self.alive():
-                self.job_header.refresh()
-                self.job_controls.refresh()
-                self.sync_job_visibility()
+                with self.client:
+                    self.job_header.refresh()
+                    self.job_controls.refresh()
+                    self.sync_job_visibility()
         else:
             self.refresh_all()
         if preview:
@@ -1451,7 +1470,7 @@ class SwingTracePage:
             new_job["drawing_scope"] = self.scope
             new_job["trail_style"] = self.style_key
             self.job = new_job
-            ui.run_javascript(f"history.replaceState(null, '', '?job={new_job['id']}')")
+            self.js(f"history.replaceState(null, '', '?job={new_job['id']}')")
         await self.after_change()
 
     async def maybe_export(self) -> None:
@@ -1509,7 +1528,7 @@ class SwingTracePage:
             return
         restored = restore_job(job_id)
         if restored is None:
-            ui.run_javascript("history.replaceState(null, '', location.pathname)")
+            self.js("history.replaceState(null, '', location.pathname)")
             self.tracking_message = ("info", "前回の編集データは保存期間（24時間）を過ぎたか、"
                                              "サーバーの再起動で消えたため復元できませんでした。")
             self.track_area.refresh()
@@ -1523,7 +1542,7 @@ class SwingTracePage:
             self.before_input.set_value(self.before)
             self.after_input.set_value(self.after)
             self.thickness_slider.set_value(self.thickness)
-        ui.notify("編集中のデータを復元しました")
+        self.notify("編集中のデータを復元しました")
         await self.after_change()
 
 
