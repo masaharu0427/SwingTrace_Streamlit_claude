@@ -1,7 +1,7 @@
 # GitHub の main が更新されたら、Hugging Face の Space に同じファイルを送ります。
 # 事前に、このリポジトリの Settings → Secrets and variables → Actions で次を登録してください。
 #   Secrets   : HF_TOKEN  … Hugging Face のアクセストークン（Write 権限）
-#   Variables : HF_SPACE  … 送り先の Space（例: your-name/your-space）
+#   Variables : HF_SPACE  … 送り先の Space（省略時は masaharu0427/SwingTrace）
 name: Sync to Hugging Face Space
 
 on:
@@ -26,11 +26,11 @@ jobs:
       - name: Upload files to the Space
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          HF_SPACE: ${{ vars.HF_SPACE }}
+          HF_SPACE: ${{ vars.HF_SPACE || 'masaharu0427/SwingTrace' }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
           if [ -z "$HF_TOKEN" ] || [ -z "$HF_SPACE" ]; then
-            echo "::error::HF_TOKEN（Secrets）と HF_SPACE（Variables）を登録してください。"
+            echo "::error::Settings → Secrets and variables → Actions → Secrets に HF_TOKEN（hf_ で始まるトークン）を登録してください。"
             exit 1
           fi
           pip install --quiet "huggingface_hub>=0.25"
