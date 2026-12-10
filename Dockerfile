@@ -8,7 +8,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 # Spaces runs the container as user 1000.
-RUN useradd -m -u 1000 user
+RUN useradd -m -u 1000 user \
+    && mkdir -p /home/user/app \
+    && chown user:user /home/user/app
 USER user
 ENV HOME=/home/user \
     PATH=/home/user/.local/bin:$PATH \

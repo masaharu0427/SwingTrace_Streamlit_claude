@@ -4,6 +4,7 @@ from __future__ import annotations
 from base64 import b64encode
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import re
 from shutil import copyfileobj, rmtree
@@ -13,14 +14,18 @@ import time
 from types import SimpleNamespace
 from uuid import uuid4
 
-import cv2
-from fastapi import Request
-from fastapi.responses import JSONResponse
-from nicegui import Client, app, run, ui
+from cpu_limits import configure_threads
 
-from tracking import Detection, Detector, estimate_path
-from trajectory import estimate_timing, render_trajectory
-from video_io import (
+CPU_THREADS = configure_threads()  # Must run before cv2 / numpy / torch are imported.
+
+import cv2  # noqa: E402
+from fastapi import Request  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
+from nicegui import Client, app, run, ui  # noqa: E402
+
+from tracking import Detection, Detector, estimate_path  # noqa: E402
+from trajectory import estimate_timing, render_trajectory  # noqa: E402
+from video_io import (  # noqa: E402
     DEFAULT_TRAIL_STYLE, MAX_FRAMES, MAX_SECONDS, SHAFT_EXTENSION, ShaftPlane, TrailStyle,
     VideoInfo, analyze, export_video, normalize, open_video, preview_jpeg, run_ffmpeg,
 )
@@ -57,6 +62,9 @@ METHODS = {
     "normal": "通常（PCなど）",
     "mobile": "Android向け（分割送信）",
 }
+
+cv2.setNumThreads(CPU_THREADS)
+print(f"[SwingTrace] compute threads: {CPU_THREADS} (host CPUs: {os.cpu_count()})", flush=True)
 
 JOBS_ROOT.mkdir(parents=True, exist_ok=True)
 UPLOADS_ROOT.mkdir(parents=True, exist_ok=True)
@@ -343,10 +351,12 @@ def start_job(upload: Upload, image_size: int, progress: Progress) -> dict:
         except RuntimeError as error:
             raise RuntimeError(f"動画は受信済みですが、読み込みに失敗しました。{error}") from error
         progress.check()
+        loaded = time.monotonic()
         progress.text = "SwingTraceモデルを準備中です。初回は約40MBを取得します…"
         detector = get_detector()
         progress.check()
         progress.text, progress.value = "クラブヘッドを追跡しています…", 0.0
+        tracking_started = time.monotonic()
 
         def step(done: int, total: int) -> None:
             progress.value = done / total
@@ -354,6 +364,11 @@ def start_job(upload: Upload, image_size: int, progress: Progress) -> dict:
             progress.check()
 
         detections = analyze(source, info, detector, image_size, step)
+        finished = time.monotonic()
+        print(f"[SwingTrace] {info.width}x{info.height} {info.fps:g}fps {info.frames}コマ: "
+              f"読み込み {loaded - started:.1f}s / モデル準備 {tracking_started - loaded:.1f}s / "
+              f"追跡 {finished - tracking_started:.1f}s ({(finished - tracking_started) / info.frames * 1000:.0f}ms/コマ)",
+              flush=True)
         save_detections(root, detections)
     except BaseException:
         # Also runs when the analysis is stopped with the cancel button.
@@ -1466,10 +1481,12 @@ class SwingTracePage:
             progress.text = f"MP4作成中 · {done:,} / {total:,} コマ"
             progress.check()
 
+        started = time.monotonic()
         try:
             await run.io_bound(export_video, job["source"], job["info"], d.render_path, target, step,
                                split=d.split, end=d.end, style=self.style, shaft_plane=shaft_plane)
             job["export"] = target
+            print(f"[SwingTrace] MP4作成 {time.monotonic() - started:.1f}s", flush=True)
             job.pop("style_changed", None)
             job.pop("shaft_changed", None)
         except Cancelled:
