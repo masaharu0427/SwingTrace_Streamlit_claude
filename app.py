@@ -58,9 +58,9 @@ STATUS = {
     "excluded": "軌道から除外",
 }
 METHODS = {
-    "compressed": "縮小して送信",
     "normal": "通常（PCなど）",
     "mobile": "Android向け（分割送信）",
+    "compressed": "縮小して送信",
 }
 
 cv2.setNumThreads(CPU_THREADS)
@@ -938,7 +938,7 @@ class SwingTracePage:
         self.job: dict | None = None
         self.upload: Upload | None = None
         self.upload_error: str | None = None
-        self.method = "compressed"
+        self.method = "normal"
         self.image_size = 640
         self.scope = "follow"
         self.before = DEFAULT_TRAIL_STYLE.before
