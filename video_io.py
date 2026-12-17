@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import subprocess
 import tempfile
@@ -123,6 +123,50 @@ def normalize(source: Path, output: Path, tick=None) -> VideoInfo:
     if info.frames > MAX_FRAMES or info.frames / info.fps > MAX_SECONDS + 0.05:
         raise RuntimeError(f"{MAX_SECONDS}秒・{MAX_FRAMES:,}コマ以内のスイング動画に切り詰めてください。")
     return info
+
+
+ORIGINAL_MAX_SIDE = 3840
+
+
+def prepare_original(source: Path, output: Path, analysis: VideoInfo, max_fps: float | None,
+                     max_seconds: float, tick=None) -> VideoInfo:
+    """Decode the original video with the same frame timing as the analysis video, at full size.
+
+    The analysis video was made with the same frame filters plus a smaller scale, so the frames
+    match one to one. Sizes above 4K are reduced to a long side of 3840 px.
+    """
+    filters = [f"scale=w='min({ORIGINAL_MAX_SIDE},iw)':h='min({ORIGINAL_MAX_SIDE},ih)':"
+               "force_original_aspect_ratio=decrease:force_divisible_by=2", "setsar=1"]
+    if max_fps is not None:
+        filters.append(f"fps='min(source_fps,{max_fps:g})'")
+    args = ["-nostdin", "-threads", "2", "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?",
+            "-t", str(max_seconds + 1), "-filter_threads", "2", "-vf", ",".join(filters)]
+    if max_fps is None:
+        args += ["-fps_mode", "cfr"]
+    args += ["-c:v", "libx264", "-threads:v", "2", "-preset", "veryfast", "-crf", "16",
+             "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", str(output)]
+    try:
+        run_ffmpeg(args, tick)
+        with open_video(output) as capture:
+            info = VideoInfo(capture.get(cv2.CAP_PROP_FPS), int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                             int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+                             int(capture.get(cv2.CAP_PROP_FRAME_COUNT)))
+        if info.frames != analysis.frames or abs(info.fps - analysis.fps) > 0.01:
+            raise RuntimeError("元の動画と解析した動画のコマが一致しません。解析に使った動画と同じものを選ぶか、"
+                               "解析用の解像度で保存してください。")
+        if abs(info.width / info.height - analysis.width / analysis.height) > 0.01:
+            raise RuntimeError("元の動画と解析した動画の縦横の比率が一致しません。同じ動画を選んでください。")
+        return info
+    except BaseException:
+        output.unlink(missing_ok=True)
+        raise
+
+
+def scale_path(path: list[Sample], sx: float, sy: float) -> list[Sample]:
+    """Head positions moved from the analysis size to another size of the same video."""
+    return [sample if sample.point is None else
+            replace(sample, point=(round(sample.point[0] * sx), round(sample.point[1] * sy)))
+            for sample in path]
 
 
 def analyze(path: Path, info: VideoInfo, detector, image_size: int, progress):

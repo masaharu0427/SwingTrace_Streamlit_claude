@@ -27,7 +27,8 @@ from tracking import Detection, Detector, estimate_path  # noqa: E402
 from trajectory import estimate_timing, render_trajectory  # noqa: E402
 from video_io import (  # noqa: E402
     DEFAULT_TRAIL_STYLE, MAX_FRAMES, MAX_SECONDS, SHAFT_EXTENSION, ShaftPlane, TrailStyle,
-    VideoInfo, analyze, export_video, normalize, open_video, preview_jpeg, run_ffmpeg,
+    VideoInfo, analyze, export_video, normalize, open_video, prepare_original, preview_jpeg, run_ffmpeg,
+    scale_path,
 )
 
 DEFAULT_SHAFT_POINTS = ((.70, .85), (.52, .52))
@@ -47,7 +48,8 @@ TRANSFER_ID = re.compile(r"[A-Za-z0-9-]{8,80}")
 MEDIA_URL = "/swingtrace-media"
 # Editing state that is written to disk so a reload of the page can restore it.
 SAVED_FIELDS = ("split", "end", "follow_end", "drawing_scope", "trail_style", "shaft_start",
-                "shaft_points", "style_changed", "shaft_changed", "tracking_seconds")
+                "shaft_points", "style_changed", "shaft_changed", "tracking_seconds",
+                "upload_kind", "export_original")
 
 STATUS = {
     "head": "AI検出",
@@ -270,6 +272,31 @@ def invalidate_export(job) -> None:
         job["export"] = None
 
 
+def original_file(job) -> Path | None:
+    """The original video kept on the server (not available after 縮小して送信 until chosen again)."""
+    return next((path for path in sorted(job["dir"].glob("original.*")) if path.is_file()), None)
+
+
+def original_export_source(job, tick=None) -> tuple[Path, VideoInfo]:
+    """Full-size video with the same frames as the analysis video, made once per job."""
+    output = job["dir"] / "export_source.mp4"
+    analysis = job["info"]
+    if output.is_file():
+        with open_video(output) as capture:
+            info = VideoInfo(capture.get(cv2.CAP_PROP_FPS), int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                             int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)), int(capture.get(cv2.CAP_PROP_FRAME_COUNT)))
+        if info.frames == analysis.frames:
+            return output, info
+        output.unlink(missing_ok=True)
+    source = original_file(job)
+    if source is None:
+        raise RuntimeError("元の動画を選んでください。")
+    normal = job.get("upload_kind") == "normal"
+    info = prepare_original(source, output, analysis, None if normal else MOBILE_MAX_FPS,
+                            MAX_SECONDS if normal else MOBILE_MAX_SECONDS, tick)
+    return output, info
+
+
 def change_shaft_plane(job, start: int | None = None) -> None:
     if start is not None:
         job["shaft_start"] = start
@@ -347,7 +374,7 @@ def start_job(upload: Upload, image_size: int, progress: Progress) -> dict:
                 input_path.replace(source)
             else:
                 info = (normalize_mobile if upload.kind == "mobile" else normalize)(input_path, source, tick)
-                input_path.unlink()
+                # Kept for saving the MP4 at the original resolution (removed with the job after 24 hours).
         except RuntimeError as error:
             raise RuntimeError(f"動画は受信済みですが、読み込みに失敗しました。{error}") from error
         progress.check()
@@ -378,7 +405,7 @@ def start_job(upload: Upload, image_size: int, progress: Progress) -> dict:
         "id": job_id, "dir": root, "source": source, "info": info,
         "detections": detections, "image_size": image_size,
         "split": None, "end": None, "export": None, "frame": 1, "shaft_enabled": False,
-        "filename": f"{Path(upload.name).stem}_swingtrace.mp4",
+        "filename": f"{Path(upload.name).stem}_swingtrace.mp4", "upload_kind": upload.kind,
         "tracking_seconds": round(time.monotonic() - started, 1),
     }
 
@@ -1183,8 +1210,28 @@ class SwingTracePage:
         caption("描画範囲内の未検出区間は前後の動きから推定します。描画終了後も軌道を表示したまま再生します。")
         if d.missing:
             caption(f"描画範囲内に補間できなかったコマが {d.missing:,} 枚あります。")
+        info = job["info"]
+        ui.label("保存する動画の解像度").classes("text-sm")
+        ui.radio({False: f"解析用の解像度（{info.width}×{info.height}）", True: "元の解像度"},
+                 value=bool(job.get("export_original")), on_change=self.on_export_resolution) \
+            .props("inline").set_enabled(self.busy is None)
+        needs_original = bool(job.get("export_original")) and original_file(job) is None \
+            and not (job["dir"] / "export_source.mp4").is_file()
+        if job.get("export_original"):
+            if needs_original:
+                caption("「縮小して送信」で取り込んだため、サーバーには縮小版しかありません。"
+                        "縮小する前の同じ元の動画を選んでください。")
+                ui.upload(label="元の動画を選択", auto_upload=True, max_files=1,
+                          max_file_size=MAX_UPLOAD_MB * 1024 * 1024, on_upload=self.on_original_upload,
+                          on_rejected=lambda: self.notify(f"{MAX_UPLOAD_MB} MB以下の動画を選んでください。",
+                                                          type="warning")) \
+                    .props("flat bordered color=primary text-color=dark").classes("w-full")
+            else:
+                caption("元の動画の解像度で書き出します（4Kを超える場合は長辺3840 px）。"
+                        "初回は元の動画の準備に少し時間がかかります。")
         ui.button("軌道付きMP4を作成", on_click=lambda: self.export(requested=True)) \
-            .props("color=primary unelevated").set_enabled(d.can_export and self.busy is None)
+            .props("color=primary unelevated").set_enabled(d.can_export and self.busy is None
+                                                           and not needs_original)
         if self.export_message:
             message(*self.export_message)
         if self.busy == "export":
@@ -1196,6 +1243,9 @@ class SwingTracePage:
         if job.get("shaft_changed") and job["export"] is None:
             caption("シャフトプレーンの設定を保存動画に反映するには「軌道付きMP4を作成」を押してください。")
         if job["export"] is not None and job["export"].is_file():
+            size = job.get("export_size")
+            if size:
+                caption(f"保存した動画の解像度　{size[0]}×{size[1]}")
             version = job["export"].stat().st_mtime_ns
             url = f"{MEDIA_URL}/{job['id']}/swingtrace.mp4?v={version}"
             ui.video(url).classes("w-full").style("max-height: 80vh")
@@ -1378,6 +1428,33 @@ class SwingTracePage:
         job["auto_export_pending"] = self.auto_export
         await self.after_change()
 
+    async def on_export_resolution(self, e) -> None:
+        job = self.job
+        if job is None or bool(job.get("export_original")) == bool(e.value):
+            return
+        job["export_original"] = bool(e.value)
+        invalidate_export(job)
+        save_job(job)
+        self.export_area.refresh()
+
+    def on_original_upload(self, e) -> None:
+        job = self.job
+        if job is None:
+            return
+        for previous in job["dir"].glob("original.*"):
+            previous.unlink(missing_ok=True)
+        suffix = Path(e.name or "").suffix.lower()
+        target = job["dir"] / ("original" + (suffix if re.fullmatch(r"\.[a-z0-9]{1,8}", suffix) else ".mp4"))
+        # Copy right away: the uploaded file is closed when the upload request ends.
+        with target.open("wb") as output:
+            copyfileobj(e.content, output)
+        if target.stat().st_size == 0:
+            target.unlink(missing_ok=True)
+            self.notify("動画が空です。選び直してください。", type="warning")
+            return
+        (job["dir"] / "export_source.mp4").unlink(missing_ok=True)
+        self.export_area.refresh()
+
     async def download_track(self) -> None:
         """Per-frame head positions, to reproduce the color change outside the app."""
         job = self.job
@@ -1505,6 +1582,12 @@ class SwingTracePage:
         follow_requested = job.pop("follow_export_requested", False)
         if not (d.can_export and (auto_requested or requested or follow_requested)):
             return
+        if job.get("export_original") and original_file(job) is None \
+                and not (job["dir"] / "export_source.mp4").is_file():
+            if requested:
+                self.export_message = ("error", "元の解像度で保存するには、元の動画を選んでください。")
+                self.export_area.refresh()
+            return
         self.busy = "export"
         self.progress = Progress(text="軌道付き動画を書き出しています…", value=0.0)
         self.export_message = None
@@ -1522,10 +1605,22 @@ class SwingTracePage:
 
         started = time.monotonic()
         try:
-            await run.io_bound(export_video, job["source"], job["info"], d.render_path, target, step,
+            source, info, path = job["source"], job["info"], d.render_path
+            if job.get("export_original"):
+                def tick(elapsed: float) -> None:
+                    progress.text = f"元の解像度の動画を準備しています… {elapsed:.0f}秒"
+                    progress.check()
+
+                progress.text, progress.value = "元の解像度の動画を準備しています…", None
+                source, info = await run.io_bound(original_export_source, job, tick)
+                analysis = job["info"]
+                path = scale_path(path, info.width / analysis.width, info.height / analysis.height)
+                progress.value = 0.0
+            await run.io_bound(export_video, source, info, path, target, step,
                                split=d.split, end=d.end, style=self.style, shaft_plane=shaft_plane)
+            job["export_size"] = (info.width, info.height)
             job["export"] = target
-            print(f"[SwingTrace] MP4作成 {time.monotonic() - started:.1f}s", flush=True)
+            print(f"[SwingTrace] MP4作成 {info.width}x{info.height} {time.monotonic() - started:.1f}s", flush=True)
             job.pop("style_changed", None)
             job.pop("shaft_changed", None)
         except Cancelled:
