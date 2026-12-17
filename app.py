@@ -392,7 +392,7 @@ def derive(job: dict, scope: str) -> SimpleNamespace:
         return cached[1]
     info = job["info"]
     path = estimate_path(job["detections"], job.get("corrections", {}), info.fps, info.width, info.height)
-    suggestion = estimate_timing(path, info.fps, info.height)
+    suggestion = estimate_timing(path, info.fps, info.height, info.width)
     include_follow = scope == "follow"
     end_key = "follow_end" if include_follow else "end"
     last_seen = next((i for i in reversed(range(len(path))) if path[i].point is not None), suggestion.end)
@@ -1157,8 +1157,10 @@ class SwingTracePage:
         if d.split is None:
             caption("切り替え点を指定すると、そこから後半の色に変わります。")
         else:
+            top = d.suggestion.top
             caption(f"色の切り替え　{d.split + 1:,}コマ目（{d.split / info.fps:.2f}秒）"
-                    f"{' ・ 自動候補' if job.get('split') is None else ''}")
+                    f"{' ・ 自動候補' if job.get('split') is None else ' ・ 手動指定'}"
+                    f"{f'（最高点 {top + 1:,}コマ目）' if top is not None else ''}")
         if d.include_follow and d.suggestion.occlusion_found and d.last_seen <= d.suggestion.end:
             caption("ヘッドが再び見えるコマを検出できた場合に、フォローまで描画します。")
         if d.end >= 0:
@@ -1166,6 +1168,7 @@ class SwingTracePage:
                 " ・ 最後の検出点" if d.include_follow else " ・ 隠れる直前の自動候補"
             )
             caption(f"描画終了　{d.end + 1:,}コマ目（{d.end / info.fps:.2f}秒）{end_label}")
+        ui.button("軌道データをダウンロード（確認用）", on_click=self.download_track).classes("w-full")
         ui.button("このコマで色を切り替える", on_click=self.set_split).classes("w-full") \
             .set_enabled(index < d.end)
 
@@ -1374,6 +1377,23 @@ class SwingTracePage:
         invalidate_export(job)
         job["auto_export_pending"] = self.auto_export
         await self.after_change()
+
+    async def download_track(self) -> None:
+        """Per-frame head positions, to reproduce the color change outside the app."""
+        job = self.job
+        if job is None:
+            return
+        info = job["info"]
+        d = derive(job, self.scope)
+        t = d.suggestion
+        lines = [f"SwingTrace Web fps={info.fps:.3f} size={info.width}x{info.height} top={t.top} "
+                 f"split={t.split} drawnSplit={d.split} override={job.get('split')} end={d.end}",
+                 "frame,kind,review,x,y"]
+        for i, sample in enumerate(d.path):
+            point = sample.point
+            xy = "," if point is None else f"{point[0] / info.width:.4f},{point[1] / info.height:.4f}"
+            lines.append(f"{i},{sample.source},{int(bool(sample.suspect))},{xy}")
+        self.download(("\n".join(lines) + "\n").encode(), "swingtrace_track.csv")
 
     async def set_split(self) -> None:
         job = self.job

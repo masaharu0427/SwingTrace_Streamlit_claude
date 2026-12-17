@@ -18,9 +18,10 @@ class Timing:
     split: int | None
     end: int
     occlusion_found: bool
+    top: int | None = None
 
 
-def estimate_timing(path: list[Sample], fps: float, height: int) -> Timing:
+def estimate_timing(path: list[Sample], fps: float, height: int, width: int | None = None) -> Timing:
     valid = np.array([i for i, sample in enumerate(path) if sample.point is not None], dtype=int)
     fallback = Timing(None, int(valid[-1]) if len(valid) else len(path) - 1, False)
     if len(valid) < 5:
@@ -28,10 +29,10 @@ def estimate_timing(path: list[Sample], fps: float, height: int) -> Timing:
 
     first = int(valid[0])
     times = np.arange(first, int(valid[-1]) + 1)
-    y = gaussian_filter1d(
-        np.interp(times, valid, [path[i].point[1] for i in valid]),
-        max(0.7, fps * 0.035), mode="nearest",
-    )
+    sigma = max(0.7, fps * 0.035)
+    y = gaussian_filter1d(np.interp(times, valid, [path[i].point[1] for i in valid]), sigma, mode="nearest")
+    x = gaussian_filter1d(np.interp(times, valid, [path[i].point[0] for i in valid]), sigma, mode="nearest")
+    width = width or round(height * 9 / 16)
     address = float(np.median(y[:max(3, round(fps * 0.16))]))
     tops, _ = find_peaks(-y, prominence=height * 0.13)
     for top in tops:
@@ -44,13 +45,58 @@ def estimate_timing(path: list[Sample], fps: float, height: int) -> Timing:
         impact = top + 1 + int(descent[0])
         if not np.any(np.abs(valid - (top + first)) <= max(1, round(fps * 0.08))):
             continue
-        reversals, _ = find_peaks(y[top:impact], prominence=height * 0.006)
-        split = first + int(top) + (int(reversals[0]) if len(reversals) else 0)
+        split = first + find_turnaround(x / width, y / height, int(top), impact, lift / height, fps)
         near_impact = np.flatnonzero(y[impact:] >= y[top] + 0.90 * lift)
         impact_frame = first + impact + (int(near_impact[0]) if len(near_impact) else 0)
         end = find_occlusion_end(path, impact_frame, split, fps)
-        return Timing(split, end if end is not None else fallback.end, end is not None)
+        return Timing(split, end if end is not None else fallback.end, end is not None, first + int(top))
     return fallback
+
+
+def find_turnaround(x: np.ndarray, y: np.ndarray, top: int, impact: int, lift: float, fps: float) -> int:
+    """Frame where the color changes: where the head turns back, not only its highest point.
+
+    Coordinates are normalized to the frame (0 to 1). This matches SwingTrace Android 1.0.40.
+    Seen from behind, the head often drifts behind the player's head after its highest
+    point, slowly and for over a second in some swings, and turns back from a sharp tip.
+    """
+    tip = _back_tip(x, y, top, impact - 1, lift)
+    return tip if tip >= 0 else _sideways(x, y, top, impact, lift, fps)
+
+
+def _back_tip(x: np.ndarray, y: np.ndarray, top: int, limit: int, lift: float) -> int:
+    # Follow the head while it moves away from the top; it turns back once it is clearly
+    # away from that farthest point without getting farther from the top.
+    tip, reach = -1, 0.0
+    for i in range(top + 1, min(limit, len(y) - 1) + 1):
+        if y[i] - y[top] > 0.35 * lift:  # well below the top: already in the downswing
+            break
+        length = float(np.hypot(x[i] - x[top], y[i] - y[top]))
+        if length > reach:
+            tip, reach = i, length
+        elif reach >= 0.04 and np.hypot(x[i] - x[tip], y[i] - y[tip]) >= 0.25 * reach:
+            return tip
+    return -1
+
+
+def _sideways(x: np.ndarray, y: np.ndarray, top: int, impact: int, lift: float, fps: float) -> int:
+    # The head may keep travelling sideways past its highest point before it turns back.
+    start = max(0, top - max(2, round(fps * 0.10)))
+    travel = x[top] - x[start]
+    if abs(travel) < 0.012:
+        return top
+    side = float(np.sign(travel))
+    limit = min(impact - 1, top + round(fps * 0.40), len(y) - 1)
+    best, farthest = top, side * x[top]
+    for i in range(top + 1, limit + 1):
+        if y[i] - y[top] > 0.30 * lift:
+            break
+        reach = side * x[i]
+        if reach > farthest:
+            best, farthest = i, reach
+        elif farthest - reach > 0.008:
+            break
+    return best if side * (x[best] - x[top]) >= 0.004 else top
 
 
 def find_occlusion_end(path: list[Sample], impact: int, split: int, fps: float) -> int | None:

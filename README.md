@@ -54,3 +54,10 @@ macOS・Linux では `python3.12 -m venv .venv`、`.venv/bin/python -m pip insta
 - 学習済みモデルは Nishanth Madthila の [SwingTrace](https://github.com/nishsm/golf-club-detection-swingtrace/tree/609af10e19bae6741e016c41caa966c6e6124faf) の公開重みです。この試験版は元の重みを使い、軌道の補間・修正画面・MP4出力を実装しています。
 - 元のモデルは [Ultralytics YOLO11](https://github.com/ultralytics/ultralytics) を [golf-club-tracking データセット](https://universe.roboflow.com/club-head-tracking/golf-club-tracking)（CC BY 4.0）で追加学習したものです。
 - 本試験版とモデルのライセンスは AGPL-3.0 です。ライセンス本文は `LICENSE` を参照してください。
+
+## 色の切り替え位置（Android 1.0.40 と同じ判定）
+
+- 後方撮影では、ヘッドが最高点に達したあと、頭の後ろへゆっくり下がり、尖った先端で折り返してからダウンスイングに入ることがあります（2273.mp4では最高点から約1.5秒）。これまでは最高点のあとの高さの小さな山で切り替えていたため、この区間がダウンスイングの色になることがありました。最高点からの距離で先端を探し、そこで色を切り替えます。最高点ですぐ下りに入るスイングは、従来どおり最高点で切り替えます。
+- 「軌道の色と描画範囲」の切り替えコマの横に、最高点のコマ番号を表示します。
+- 「軌道データをダウンロード（確認用）」で、各コマのヘッド位置をCSVで保存できます。切り替え位置がおかしい動画の確認に使います。
+- テスト: `python tests/test_timing.py`（Android版で記録した2273.mp4の軌道データ `tests/data/2273.csv` を使用）
