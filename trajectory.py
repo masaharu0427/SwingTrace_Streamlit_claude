@@ -134,9 +134,19 @@ def find_occlusion_end(path: list[Sample], impact: int, split: int, fps: float) 
 
 def render_trajectory(path: list[Sample], fps: float, width: int, height: int, end: int,
                       *, occlusion_end: int | None = None) -> list[Sample]:
-    """Join the two sides of an automatically located occlusion by their tangents."""
+    """The drawn path: smoothed, with gaps joined and the downswing reaching the ball."""
+    address = find_address(path, fps, width, height)
+    result = _render(path, fps, width, height, end, occlusion_end, address)
+    impact = impact_frame(path, address, width, height)
+    if impact is not None and impact <= end:
+        result[impact] = Sample(tuple(map(int, np.rint(address.point))), "interpolated", True)
+    return result
+
+
+def _render(path: list[Sample], fps: float, width: int, height: int, end: int,
+            occlusion_end: int | None, address: "Address | None") -> list[Sample]:
     if occlusion_end is None or not 0 <= occlusion_end < end:
-        return smooth_path(path, fps, width, height, end)
+        return smooth_path(path, fps, width, height, end, address=address)
     left = occlusion_end
     # The far side of the gap is the next direct head position, matching find_occlusion_end:
     # a shaft estimate right after the last visible head (e.g. at impact) is not the far side.
@@ -145,10 +155,10 @@ def render_trajectory(path: list[Sample], fps: float, width: int, height: int, e
     if right is None:
         right = next((i for i in range(left + 1, end + 1) if path[i].point is not None), None)
     if right is None or right == left + 1 or path[left].point is None:
-        return smooth_path(path, fps, width, height, end)
+        return smooth_path(path, fps, width, height, end, address=address)
 
-    before = smooth_path(path, fps, width, height, left)
-    after = smooth_path(path, fps, width, height, end, start=right)
+    before = smooth_path(path, fps, width, height, left, address=address)
+    after = smooth_path(path, fps, width, height, end, start=right, address=address)
     result = before[:left + 1] + path[left + 1:right] + after[right:]
     if any(sample.source == "excluded" for sample in path[left + 1:right]):
         return result
@@ -164,8 +174,61 @@ def render_trajectory(path: list[Sample], fps: float, width: int, height: int, e
     return result
 
 
+@dataclass(frozen=True)
+class Address:
+    point: np.ndarray     # head position while the player stands still at address
+    takeaway: np.ndarray  # unit direction in which the head leaves the ball
+
+
+def find_address(path: list[Sample], fps: float, width: int, height: int) -> Address | None:
+    """The still head position at the start and the direction it first moves away in."""
+    direct = [i for i, sample in enumerate(path)
+              if sample.point is not None and sample.source in ("head", "manual")]
+    count = max(3, round(fps * 0.16))
+    if len(direct) <= count:
+        return None
+    diagonal = float(np.hypot(width, height))
+    still = np.asarray([path[i].point for i in direct[:count]], dtype=float)
+    point = np.median(still, axis=0)
+    if np.max(np.linalg.norm(still - point, axis=1)) > 0.03 * diagonal:
+        return None
+    away = next((np.asarray(path[i].point, dtype=float) for i in direct[count:]
+                 if np.linalg.norm(np.asarray(path[i].point) - point) >= 0.08 * diagonal), None)
+    if away is None:
+        return None
+    return Address(point, (away - point) / np.linalg.norm(away - point))
+
+
+def impact_frame(path: list[Sample], address: Address | None, width: int, height: int) -> int | None:
+    """The frame to draw at the ball when no frame shows the head there.
+
+    At 30 fps the head can be seen just short of the ball in one frame and already past it
+    in the next (Golf_FaceOn_RH: frames 113 and 114), so the line turned back before the
+    ball. The head passes its address position at impact, so the frame after the last one
+    short of the ball is drawn there, unless the head itself was detected in that frame.
+    The gaps on both sides are joined from the detected positions before this is applied.
+    """
+    if address is None:
+        return None
+    diagonal = float(np.hypot(width, height))
+    top = next((i for i, sample in enumerate(path) if sample.point is not None
+                and address.point[1] - sample.point[1] >= 0.16 * height), None)
+    if top is None:
+        return None
+    approach = next((i for i in range(top + 1, len(path) - 1)
+                     if path[i].point is not None and path[i].source in ("head", "manual")
+                     and np.linalg.norm(np.asarray(path[i].point) - address.point) <= 0.06 * diagonal), None)
+    if approach is None or path[approach + 1].source in ("head", "manual", "excluded"):
+        return None
+    short = address.point - np.asarray(path[approach].point, dtype=float)
+    # Still on the way in (on the takeaway side of the ball), and not already at it.
+    if np.linalg.norm(short) <= 0.015 * diagonal or float(short @ -address.takeaway) <= 0:
+        return None
+    return approach + 1
+
+
 def bridge_gap(p0, p1, t0, t1, left: int, right: int, width: int, height: int,
-               *, along_start: bool = False) -> list[Point]:
+               *, along_start: bool = False, arrival: np.ndarray | None = None) -> list[Point]:
     """Points for the frames between left and right, joined by the tangents at both sides."""
     p0, p1 = np.asarray(p0, dtype=float), np.asarray(p1, dtype=float)
     mean_velocity = (p1 - p0) / (right - left)
@@ -175,6 +238,12 @@ def bridge_gap(p0, p1, t0, t1, left: int, right: int, width: int, height: int,
     # curve backwards (below and past the ball): keep only the part of each tangent along the gap.
     chord = (p1 - p0) / max(np.linalg.norm(p1 - p0), 1e-6)
     tangents = [v - min(0.0, float(v @ chord)) * chord for v in tangents]
+    if arrival is not None and t1 is not None and float(np.asarray(t1) @ chord) < 0:
+        # The far side is at the ball and the next frame already shows the head going back
+        # up, so its direction says nothing about how the head came in. It comes back to
+        # the ball along the line it left it in, lagging at the top and swinging out late
+        # (Golf_FaceOn_RH: frames 103-112).
+        tangents[1] = -arrival * 2.4 * np.linalg.norm(mean_velocity)
     if along_start:
         # Right after impact the head leaves the ball upwards, not in the direction it came
         # in, so the speed at impact says nothing about the sideways direction.
@@ -186,7 +255,7 @@ def bridge_gap(p0, p1, t0, t1, left: int, right: int, width: int, height: int,
 
 
 def smooth_path(path: list[Sample], fps: float, width: int, height: int, end: int,
-                *, start: int = 0) -> list[Sample]:
+                *, start: int = 0, address: Address | None = None) -> list[Sample]:
     """Fit a smooth curve to detected points within the chosen drawing range."""
     updated = list(path)
     stop = min(end + 1, len(path))
@@ -217,8 +286,12 @@ def smooth_path(path: list[Sample], fps: float, width: int, height: int, end: in
             left, right = int(frames[-1]), int(next_frames[0])
             t0 = fitted[-1] - fitted[-2] if len(fitted) > 1 else None
             t1 = next_fitted[1] - next_fitted[0] if len(next_fitted) > 1 else None
-            for index, point in enumerate(bridge_gap(fitted[-1], next_fitted[0], t0, t1,
-                                                     left, right, width, height), left + 1):
+            arrives = (address is not None
+                       and np.linalg.norm(next_fitted[0] - address.point) <= 0.06 * diagonal
+                       and np.linalg.norm(fitted[-1] - address.point) >= 0.2 * diagonal)
+            for index, point in enumerate(bridge_gap(
+                    fitted[-1], next_fitted[0], t0, t1, left, right, width, height,
+                    arrival=address.takeaway if arrives else None), left + 1):
                 updated[index] = Sample(point, "interpolated", True)
         for frames, fitted in fitted_runs:
             for index, point in zip(frames, fitted):
