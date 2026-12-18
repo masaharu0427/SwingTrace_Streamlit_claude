@@ -158,12 +158,14 @@ def render_trajectory(path: list[Sample], fps: float, width: int, height: int, e
     t0 = p0 - before[left - 1].point if left and before[left - 1].point is not None else None
     t1 = (np.asarray(after[right + 1].point) - p1
           if right < end and after[right + 1].point is not None else None)
-    for index, point in enumerate(bridge_gap(p0, p1, t0, t1, left, right, width, height), left + 1):
+    for index, point in enumerate(bridge_gap(p0, p1, t0, t1, left, right, width, height,
+                                             along_start=True), left + 1):
         result[index] = Sample(point, "interpolated", True)
     return result
 
 
-def bridge_gap(p0, p1, t0, t1, left: int, right: int, width: int, height: int) -> list[Point]:
+def bridge_gap(p0, p1, t0, t1, left: int, right: int, width: int, height: int,
+               *, along_start: bool = False) -> list[Point]:
     """Points for the frames between left and right, joined by the tangents at both sides."""
     p0, p1 = np.asarray(p0, dtype=float), np.asarray(p1, dtype=float)
     mean_velocity = (p1 - p0) / (right - left)
@@ -173,6 +175,10 @@ def bridge_gap(p0, p1, t0, t1, left: int, right: int, width: int, height: int) -
     # curve backwards (below and past the ball): keep only the part of each tangent along the gap.
     chord = (p1 - p0) / max(np.linalg.norm(p1 - p0), 1e-6)
     tangents = [v - min(0.0, float(v @ chord)) * chord for v in tangents]
+    if along_start:
+        # Right after impact the head leaves the ball upwards, not in the direction it came
+        # in, so the speed at impact says nothing about the sideways direction.
+        tangents[0] = max(0.0, float(tangents[0] @ chord)) * chord
     tangents = [v * min(1, limit / max(np.linalg.norm(v), 1e-6)) for v in tangents]
     bridge = CubicHermiteSpline([left, right], [p0, p1], tangents, axis=0)
     points = np.rint(np.clip(bridge(np.arange(left + 1, right)), [0, 0], [width - 1, height - 1]))
@@ -187,7 +193,7 @@ def smooth_path(path: list[Sample], fps: float, width: int, height: int, end: in
     diagonal = float(np.hypot(width, height))
     # A long run of undetected frames (e.g. the head slowly passing behind the player at the
     # top) is joined by its two sides' tangents; the smoothing fit alone swings far off there.
-    long_gap = max(4, round(fps * 0.25))
+    long_gap = max(3, round(fps * 0.15))
     breaks = [start - 1, *(i for i in range(start, stop) if path[i].source == "excluded"), stop]
     for previous_break, finish in zip(breaks, breaks[1:]):
         known = [i for i in range(previous_break + 1, finish) if path[i].point is not None]

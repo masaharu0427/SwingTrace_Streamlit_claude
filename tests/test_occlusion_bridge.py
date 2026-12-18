@@ -53,6 +53,12 @@ def test_top_does_not_follow_a_wire_to_the_edge():
     drawn = render_trajectory(path, FPS, WIDTH, HEIGHT, len(path) - 1, occlusion_end=timing.end)
     x, y = drawn[205].point
     assert abs(x / WIDTH - 0.19) < 0.04 and abs(y / HEIGHT - 0.26) < 0.03, (x / WIDTH, y / HEIGHT)
+    # Coming down: the head arrives low and nearly flat (seen near (0.51, 0.71) at 226),
+    # not along a straight steep line from the top.
+    x, y = drawn[226].point
+    assert abs(x / WIDTH - 0.51) < 0.04 and abs(y / HEIGHT - 0.71) < 0.03, (x / WIDTH, y / HEIGHT)
+    # After impact it leaves the ball upwards, not off to the right of the ball.
+    assert max(drawn[i].point[0] for i in range(230, 257)) <= path[229].point[0] + 0.01 * WIDTH
     # The color changes where the head turns back from farthest behind the player (219).
     assert 216 <= timing.split <= 221, timing
 
