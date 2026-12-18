@@ -34,6 +34,8 @@ class TrailStyle:
 
 
 DEFAULT_TRAIL_STYLE = TrailStyle()
+# Opacity of the dark edge around the line (0xb0 in SwingTrace Android).
+OUTLINE_OPACITY = 0xB0
 SHAFT_EXTENSION = 2.2
 
 
@@ -203,6 +205,9 @@ class Trail:
         self.marker_radius = max(2, round(min(height, width) / 270)) + 4
         self.colors = style.colors_bgr()
         self.masks = tuple(np.zeros((height, width), dtype=np.uint8) for _ in self.colors)
+        # A dark edge under both colors, as in SwingTrace Android, so the line stays clear over
+        # bright clothes and dark nets alike.
+        self.outline = np.zeros((height, width), dtype=np.uint8)
         self.curves = curve_segments(path, end, width, height)
 
     def phase(self, index: int) -> int:
@@ -211,16 +216,20 @@ class Trail:
     def extend(self, index: int) -> None:
         vertices = self.curves.get(index)
         if vertices is not None:
+            cv2.polylines(self.outline, [vertices], False, OUTLINE_OPACITY, self.thickness + 2,
+                          cv2.LINE_AA, shift=4)
             mask = self.masks[self.phase(index)]
             cv2.polylines(mask, [vertices], False, 255, self.thickness, cv2.LINE_AA, shift=4)
 
     def composite(self, frame: np.ndarray, sample: Sample, index: int, *, review=False) -> None:
-        for mask, color in zip(self.masks, self.colors):
+        for mask, color in ((self.outline, (0, 0, 0)), *zip(self.masks, self.colors)):
             indices = np.nonzero(mask)
             opacity = mask[indices].astype(np.float32)[:, None] / 255.0
             frame[indices] = frame[indices] * (1 - opacity) + np.asarray(color) * opacity
-        if sample.point is None or index > self.end:
-            return
+        height, width = frame.shape[:2]
+        if (sample.point is None or index > self.end
+                or not (0 <= sample.point[0] < width and 0 <= sample.point[1] < height)):
+            return  # no marker for a head outside the picture
         color = self.colors[self.phase(index)]
         if review and sample.source == "manual":
             color = (255, 220, 40)

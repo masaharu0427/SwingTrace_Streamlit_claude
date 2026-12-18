@@ -33,11 +33,6 @@ def test_shaft_right_after_impact_still_bridges_the_gap():
     assert lowest <= ball_y + 0.02 * HEIGHT, lowest
 
 
-if __name__ == "__main__":
-    test_shaft_right_after_impact_still_bridges_the_gap()
-    test_top_does_not_follow_a_wire_to_the_edge()
-    print("follow-through bridge: OK")
-
 
 def test_top_does_not_follow_a_wire_to_the_edge():
     # 208-212 came from a shaft box merged with a net wire running to the left edge; the
@@ -67,3 +62,9 @@ def test_top_does_not_follow_a_wire_to_the_edge():
     long_box = ((2, 302, 188, 420), 0.6)
     short_box = ((110, 330, 188, 420), 0.5)
     assert shaft_tip([long_box, short_box], [hand], diagonal, (0, 0, WIDTH, HEIGHT)) == (110, 330)
+
+
+if __name__ == "__main__":
+    test_shaft_right_after_impact_still_bridges_the_gap()
+    test_top_does_not_follow_a_wire_to_the_edge()
+    print("follow-through bridge: OK")

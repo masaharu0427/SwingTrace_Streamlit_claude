@@ -56,7 +56,7 @@ def estimate_timing(path: list[Sample], fps: float, height: int, width: int | No
 def find_turnaround(x: np.ndarray, y: np.ndarray, top: int, impact: int, lift: float, fps: float) -> int:
     """Frame where the color changes: where the head turns back, not only its highest point.
 
-    Coordinates are normalized to the frame (0 to 1). This matches SwingTrace Android 1.0.40.
+    Coordinates are normalized to the frame (0 to 1). This matches SwingTrace Android 1.0.43.
     Seen from behind, the head often drifts behind the player's head after its highest
     point, slowly and for over a second in some swings, and turns back from a sharp tip.
     """
@@ -87,7 +87,10 @@ def _back_tip(x: np.ndarray, y: np.ndarray, top: int, limit: int, lift: float) -
     # away from that farthest point without getting farther from the top.
     tip, reach = -1, 0.0
     for i in range(top + 1, min(limit, len(y) - 1) + 1):
-        if y[i] - y[top] > 0.35 * lift:  # well below the top: already in the downswing
+        # The head can drop far behind the player's head before it turns back (2503.mp4: about
+        # 42% of the lift, frames 129-142), so allow half the lift, as Android 1.0.43 does.
+        # A real downswing keeps moving away from the top and never turns back here.
+        if y[i] - y[top] > 0.50 * lift:
             break
         length = float(np.hypot(x[i] - x[top], y[i] - y[top]))
         if length > reach:
@@ -227,6 +230,16 @@ def impact_frame(path: list[Sample], address: Address | None, width: int, height
     return approach + 1
 
 
+def _loose(points, width: int, height: int):
+    """Keep points that left the picture (as Android 1.0.43 does).
+
+    At the top of a long backswing and in the finish the head goes above the frame
+    (2503.mp4: frames 94-105 and 189-193). Clamping those points to the edge drew a line
+    along it, so only far-off values are limited; drawing clips at the frame.
+    """
+    return np.clip(points, [-0.25 * width, -0.25 * height], [1.25 * width, 1.25 * height])
+
+
 def bridge_gap(p0, p1, t0, t1, left: int, right: int, width: int, height: int,
                *, along_start: bool = False, arrival: np.ndarray | None = None) -> list[Point]:
     """Points for the frames between left and right, joined by the tangents at both sides."""
@@ -250,7 +263,7 @@ def bridge_gap(p0, p1, t0, t1, left: int, right: int, width: int, height: int,
         tangents[0] = max(0.0, float(tangents[0] @ chord)) * chord
     tangents = [v * min(1, limit / max(np.linalg.norm(v), 1e-6)) for v in tangents]
     bridge = CubicHermiteSpline([left, right], [p0, p1], tangents, axis=0)
-    points = np.rint(np.clip(bridge(np.arange(left + 1, right)), [0, 0], [width - 1, height - 1]))
+    points = np.rint(_loose(bridge(np.arange(left + 1, right)), width, height))
     return [tuple(map(int, point)) for point in points]
 
 
@@ -280,7 +293,7 @@ def smooth_path(path: list[Sample], fps: float, width: int, height: int, end: in
                 fitted = PchipInterpolator(run, observed, axis=0)(frames)
             else:
                 fitted = fit_points(path, run, frames, observed, fps, diagonal)
-            fitted = np.rint(np.clip(fitted, [0, 0], [width - 1, height - 1])).astype(int)
+            fitted = np.rint(_loose(fitted, width, height)).astype(int)
             fitted_runs.append((frames, fitted))
         for (frames, fitted), (next_frames, next_fitted) in zip(fitted_runs, fitted_runs[1:]):
             left, right = int(frames[-1]), int(next_frames[0])
@@ -362,5 +375,5 @@ def curve_segments(path: list[Sample], end: int, width: int, height: int) -> dic
         curve = CubicSpline(group, points, axis=0, bc_type="natural")
         for i in group[1:]:
             vertices = curve(np.linspace(i - 1, i, 10))
-            curves[int(i)] = np.rint(np.clip(vertices, [0, 0], [width - 1, height - 1]) * 16).astype(np.int32)
+            curves[int(i)] = np.rint(_loose(vertices, width, height) * 16).astype(np.int32)
     return curves
