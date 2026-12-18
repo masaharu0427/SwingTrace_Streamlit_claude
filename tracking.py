@@ -233,6 +233,7 @@ def estimate_path(
             references[i] = left if left is not None else right
 
     previous_pass = list(path)
+    from_tip = set()
     for i, detection in enumerate(detections):
         if previous_pass[i].source != "missing":
             continue
@@ -257,12 +258,15 @@ def estimate_path(
             path[i] = Sample(clip(point), "head", True)
         elif tip_agrees:
             path[i] = Sample(clip(tip), "shaft", True)
+            from_tip.add(i)
         elif i in bracketed and detection.shafts:
             corners = [(x, y) for x1, y1, x2, y2 in detection.shafts
                        for x in (x1, x2) for y in (y1, y2)]
             closest = min(corners, key=lambda corner: distance(reference, corner))
             if distance(reference, closest) <= 0.055 * diagonal:
                 path[i] = Sample(clip(closest), "shaft", True)
+
+    _move_tips_to_head(path, detections, from_tip, fps, width, height, diagonal)
 
     gap_span = max(1, round(fps * 0.14))
     anchors = [i for i, sample in enumerate(path) if sample.point is not None or sample.source == "excluded"]
@@ -276,3 +280,55 @@ def estimate_path(
             point = interpolate(first, last, (index - left) / (right - left))
             path[index] = Sample(point, "interpolated", True)
     return path
+
+
+def _move_tips_to_head(path: list[Sample], detections: list[Detection], from_tip: set[int],
+                       fps: float, width: int, height: int, diagonal: float) -> None:
+    """Shift runs of shaft tips onto the head center.
+
+    The shaft tip is the hosel, not the middle of the head. When the head blurs for several
+    frames in a row, the line ran along the hosel and came back to the head at both ends:
+    an S-bend in the backswing (Golf_FaceOn_RH: tips 71-78 are 30-40 px inside the head).
+    The frames right next to such a run show both, so their head-to-tip offset is added,
+    changing linearly across the run when both sides have one.
+
+    Only runs of 3 or more frames are moved, and only with an offset seen in at least two
+    frames that start right next to the run and agree. Near impact the club turns so fast
+    that the offset a few frames away no longer holds (2487.mp4: 162-168 were pushed into
+    the mat), and there the runs are short anyway.
+    """
+    def offset(start: int, step: int) -> np.ndarray | None:
+        found = []
+        index = start
+        while 0 <= index < len(path) and len(found) < 3:
+            sample, tip = path[index], detections[index].shaft_tip
+            if sample.source != "head" or tip is None \
+                    or at_border(tip, (0, 0, width, height), diagonal):
+                break
+            found.append(np.subtract(sample.point, tip))
+            index += step
+        if len(found) < 2:
+            return None
+        median = np.median(found, axis=0)
+        spread = max(np.linalg.norm(np.subtract(found, median), axis=1))
+        if np.linalg.norm(median) > 0.04 * diagonal or spread > 0.01 * diagonal:
+            return None
+        return median
+
+    ordered = sorted(from_tip)
+    runs = np.split(np.asarray(ordered, dtype=int), np.flatnonzero(np.diff(ordered) > 1) + 1) \
+        if ordered else []
+    for run in runs:
+        first, last = int(run[0]), int(run[-1])
+        if last - first + 1 < 3:
+            continue
+        before, after = offset(first - 1, -1), offset(last + 1, 1)
+        if before is None and after is None:
+            continue
+        for index in range(first, last + 1):
+            ratio = (index - first + 1) / (last - first + 2)
+            shift = (before if after is None else after if before is None
+                     else before * (1 - ratio) + after * ratio)
+            x, y = np.rint(np.add(path[index].point, shift)).astype(int)
+            path[index] = Sample((min(width - 1, max(0, int(x))), min(height - 1, max(0, int(y)))),
+                                 "shaft", True)
