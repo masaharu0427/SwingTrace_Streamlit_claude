@@ -120,7 +120,12 @@ def render_trajectory(path: list[Sample], fps: float, width: int, height: int, e
     if occlusion_end is None or not 0 <= occlusion_end < end:
         return smooth_path(path, fps, width, height, end)
     left = occlusion_end
-    right = next((i for i in range(left + 1, end + 1) if path[i].point is not None), None)
+    # The far side of the gap is the next direct head position, matching find_occlusion_end:
+    # a shaft estimate right after the last visible head (e.g. at impact) is not the far side.
+    right = next((i for i in range(left + 1, end + 1)
+                  if path[i].point is not None and path[i].source in ("head", "manual")), None)
+    if right is None:
+        right = next((i for i in range(left + 1, end + 1) if path[i].point is not None), None)
     if right is None or right == left + 1 or path[left].point is None:
         return smooth_path(path, fps, width, height, end)
 
@@ -139,6 +144,10 @@ def render_trajectory(path: list[Sample], fps: float, width: int, height: int, e
         tangents[0] = p0 - before[left - 1].point
     if right < end and after[right + 1].point is not None:
         tangents[1] = np.asarray(after[right + 1].point) - p1
+    # Over a long gap, a head speed measured at impact must not carry the curve backwards
+    # (e.g. below and past the ball): keep only the part of each tangent along the gap.
+    chord = (p1 - p0) / max(np.linalg.norm(p1 - p0), 1e-6)
+    tangents = [v - min(0.0, float(v @ chord)) * chord for v in tangents]
     tangents = [v * min(1, limit / max(np.linalg.norm(v), 1e-6)) for v in tangents]
     bridge = CubicHermiteSpline([left, right], [p0, p1], tangents, axis=0)
     points = np.rint(np.clip(bridge(np.arange(left + 1, right)), [0, 0], [width - 1, height - 1]))
