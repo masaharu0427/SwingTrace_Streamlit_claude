@@ -10,7 +10,7 @@ from scipy.sparse.linalg import spsolve
 from scipy.ndimage import gaussian_filter1d
 from scipy.signal import find_peaks
 
-from tracking import Sample
+from tracking import Point, Sample
 
 
 @dataclass(frozen=True)
@@ -61,7 +61,25 @@ def find_turnaround(x: np.ndarray, y: np.ndarray, top: int, impact: int, lift: f
     point, slowly and for over a second in some swings, and turns back from a sharp tip.
     """
     tip = _back_tip(x, y, top, impact - 1, lift)
+    if tip < 0:
+        tip = _behind_tip(x, y, top, impact - 1, lift)
     return tip if tip >= 0 else _sideways(x, y, top, impact, lift, fps)
+
+
+def _behind_tip(x: np.ndarray, y: np.ndarray, top: int, limit: int, lift: float) -> int:
+    # When the top is very high (club pointing up early), the downswing also moves away from
+    # it, so the farthest point is not a turnaround. Use the point farthest behind the player,
+    # on the side away from where the head comes down, if the head clearly went there.
+    side = float(np.sign(x[top] - x[limit]))
+    if not side:
+        return -1
+    best = -1
+    for i in range(top + 1, min(limit, len(y) - 1) + 1):
+        if y[i] - y[top] > 0.35 * lift:
+            break
+        if best < 0 or side * x[i] > side * x[best]:
+            best = i
+    return best if best >= 0 and side * (x[best] - x[top]) >= 0.04 else -1
 
 
 def _back_tip(x: np.ndarray, y: np.ndarray, top: int, limit: int, lift: float) -> int:
@@ -137,23 +155,28 @@ def render_trajectory(path: list[Sample], fps: float, width: int, height: int, e
 
     p0 = np.asarray(before[left].point, dtype=float)
     p1 = np.asarray(after[right].point, dtype=float)
+    t0 = p0 - before[left - 1].point if left and before[left - 1].point is not None else None
+    t1 = (np.asarray(after[right + 1].point) - p1
+          if right < end and after[right + 1].point is not None else None)
+    for index, point in enumerate(bridge_gap(p0, p1, t0, t1, left, right, width, height), left + 1):
+        result[index] = Sample(point, "interpolated", True)
+    return result
+
+
+def bridge_gap(p0, p1, t0, t1, left: int, right: int, width: int, height: int) -> list[Point]:
+    """Points for the frames between left and right, joined by the tangents at both sides."""
+    p0, p1 = np.asarray(p0, dtype=float), np.asarray(p1, dtype=float)
     mean_velocity = (p1 - p0) / (right - left)
     limit = max(0.005 * np.hypot(width, height), 2.4 * np.linalg.norm(mean_velocity))
-    tangents = [mean_velocity, mean_velocity]
-    if left and before[left - 1].point is not None:
-        tangents[0] = p0 - before[left - 1].point
-    if right < end and after[right + 1].point is not None:
-        tangents[1] = np.asarray(after[right + 1].point) - p1
-    # Over a long gap, a head speed measured at impact must not carry the curve backwards
-    # (e.g. below and past the ball): keep only the part of each tangent along the gap.
+    tangents = [mean_velocity if t is None else np.asarray(t, dtype=float) for t in (t0, t1)]
+    # Over a long gap, a head speed measured at one side (e.g. at impact) must not carry the
+    # curve backwards (below and past the ball): keep only the part of each tangent along the gap.
     chord = (p1 - p0) / max(np.linalg.norm(p1 - p0), 1e-6)
     tangents = [v - min(0.0, float(v @ chord)) * chord for v in tangents]
     tangents = [v * min(1, limit / max(np.linalg.norm(v), 1e-6)) for v in tangents]
     bridge = CubicHermiteSpline([left, right], [p0, p1], tangents, axis=0)
     points = np.rint(np.clip(bridge(np.arange(left + 1, right)), [0, 0], [width - 1, height - 1]))
-    for index, point in enumerate(points, left + 1):
-        result[index] = Sample(tuple(map(int, point)), "interpolated", True)
-    return result
+    return [tuple(map(int, point)) for point in points]
 
 
 def smooth_path(path: list[Sample], fps: float, width: int, height: int, end: int,
@@ -161,26 +184,44 @@ def smooth_path(path: list[Sample], fps: float, width: int, height: int, end: in
     """Fit a smooth curve to detected points within the chosen drawing range."""
     updated = list(path)
     stop = min(end + 1, len(path))
+    diagonal = float(np.hypot(width, height))
+    # A long run of undetected frames (e.g. the head slowly passing behind the player at the
+    # top) is joined by its two sides' tangents; the smoothing fit alone swings far off there.
+    long_gap = max(4, round(fps * 0.25))
     breaks = [start - 1, *(i for i in range(start, stop) if path[i].source == "excluded"), stop]
     for previous_break, finish in zip(breaks, breaks[1:]):
         known = [i for i in range(previous_break + 1, finish) if path[i].point is not None]
         if len(known) < 2:
             continue
-        first, last = known[0], known[-1]
-        frames = np.arange(first, last + 1)
-        observed = np.asarray([path[i].point for i in known], dtype=float)
-        if len(known) < 3 or len(frames) < 4:
-            fitted = PchipInterpolator(known, observed, axis=0)(frames)
-        else:
-            fitted = fit_points(path, known, frames, observed, fps, float(np.hypot(width, height)))
-        fitted = np.rint(np.clip(fitted, [0, 0], [width - 1, height - 1])).astype(int)
-        for index, point in zip(frames, fitted):
-            original = path[index]
-            if original.source == "manual":
-                continue
-            updated[index] = Sample(tuple(map(int, point)), original.source, original.suspect) if original.point is not None else (
-                Sample(tuple(map(int, point)), "interpolated", True)
-            )
+        runs = np.split(np.asarray(known), np.flatnonzero(np.diff(known) > long_gap + 1) + 1)
+        fitted_runs = []
+        for run in runs:
+            run = [int(i) for i in run]
+            frames = np.arange(run[0], run[-1] + 1)
+            observed = np.asarray([path[i].point for i in run], dtype=float)
+            if len(run) == 1:
+                fitted = observed
+            elif len(run) < 3 or len(frames) < 4:
+                fitted = PchipInterpolator(run, observed, axis=0)(frames)
+            else:
+                fitted = fit_points(path, run, frames, observed, fps, diagonal)
+            fitted = np.rint(np.clip(fitted, [0, 0], [width - 1, height - 1])).astype(int)
+            fitted_runs.append((frames, fitted))
+        for (frames, fitted), (next_frames, next_fitted) in zip(fitted_runs, fitted_runs[1:]):
+            left, right = int(frames[-1]), int(next_frames[0])
+            t0 = fitted[-1] - fitted[-2] if len(fitted) > 1 else None
+            t1 = next_fitted[1] - next_fitted[0] if len(next_fitted) > 1 else None
+            for index, point in enumerate(bridge_gap(fitted[-1], next_fitted[0], t0, t1,
+                                                     left, right, width, height), left + 1):
+                updated[index] = Sample(point, "interpolated", True)
+        for frames, fitted in fitted_runs:
+            for index, point in zip(frames, fitted):
+                original = path[index]
+                if original.source == "manual":
+                    continue
+                updated[index] = (Sample(tuple(map(int, point)), original.source, original.suspect)
+                                  if original.point is not None else
+                                  Sample(tuple(map(int, point)), "interpolated", True))
     return updated
 
 

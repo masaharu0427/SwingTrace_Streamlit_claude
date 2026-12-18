@@ -35,4 +35,29 @@ def test_shaft_right_after_impact_still_bridges_the_gap():
 
 if __name__ == "__main__":
     test_shaft_right_after_impact_still_bridges_the_gap()
+    test_top_does_not_follow_a_wire_to_the_edge()
     print("follow-through bridge: OK")
+
+
+def test_top_does_not_follow_a_wire_to_the_edge():
+    # 208-212 came from a shaft box merged with a net wire running to the left edge; the
+    # head was really near (0.19, 0.26) at 205. Such tips on the edge are no longer used.
+    from tracking import at_border, shaft_tip
+    import numpy as np
+    diagonal = float(np.hypot(WIDTH, HEIGHT))
+    path = [Sample(None, "missing", True)
+            if s.source == "shaft" and at_border(s.point, (0, 0, WIDTH, HEIGHT), diagonal) else s
+            for s in web_path()]
+    path[213] = Sample(None, "missing", True)  # interpolated from the edge point
+    timing = estimate_timing(path, FPS, HEIGHT, WIDTH)
+    drawn = render_trajectory(path, FPS, WIDTH, HEIGHT, len(path) - 1, occlusion_end=timing.end)
+    x, y = drawn[205].point
+    assert abs(x / WIDTH - 0.19) < 0.04 and abs(y / HEIGHT - 0.26) < 0.03, (x / WIDTH, y / HEIGHT)
+    # The color changes where the head turns back from farthest behind the player (219).
+    assert 216 <= timing.split <= 221, timing
+
+    # With a shaft box running to the edge and a shorter one, the shorter one gives the tip.
+    hand = ((188, 420), 0.9)
+    long_box = ((2, 302, 188, 420), 0.6)
+    short_box = ((110, 330, 188, 420), 0.5)
+    assert shaft_tip([long_box, short_box], [hand], diagonal, (0, 0, WIDTH, HEIGHT)) == (110, 330)

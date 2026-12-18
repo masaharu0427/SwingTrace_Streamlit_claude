@@ -105,7 +105,8 @@ class Detector:
                     shafts.append((box, score))
                 elif int(label) == HANDS and score >= 0.28:
                     hands.append((center, score))
-            tip = shaft_tip(shafts, hands, float(np.hypot(*result.orig_shape)))
+            height, width = result.orig_shape[:2]
+            tip = shaft_tip(shafts, hands, float(np.hypot(width, height)), (ox, oy, ox + width, oy + height))
             detections.append(make_detection(heads, tip, tuple(box for box, _ in shafts)))
         return detections
 
@@ -142,7 +143,16 @@ def distance(a: Point, b: Point) -> float:
     return float(np.hypot(a[0] - b[0], a[1] - b[1]))
 
 
-def shaft_tip(shafts, hands, diagonal: float) -> Point | None:
+def at_border(point: Point, bounds: Box, diagonal: float) -> bool:
+    """A shaft box cut off by the image edge (or merged with a wire running to it) does not
+    show where the head is, so its far corner on the edge is not used as the head."""
+    margin = 0.012 * diagonal
+    x, y = point
+    left, top, right, bottom = bounds
+    return x - left < margin or y - top < margin or right - x < margin or bottom - y < margin
+
+
+def shaft_tip(shafts, hands, diagonal: float, bounds: Box | None = None) -> Point | None:
     """The shaft end opposite the detected grip, when both boxes agree."""
     best = None
     best_cost = float("inf")
@@ -159,6 +169,8 @@ def shaft_tip(shafts, hands, diagonal: float) -> Point | None:
                 continue
             if (distance(hand, corners[alternate]) - error < 0.008 * diagonal
                     and distance(corners[grip], corners[alternate]) > 0.045 * diagonal):
+                continue
+            if bounds is not None and at_border(corners[3 - grip], bounds, diagonal):
                 continue
             cost = error / length - 0.20 * (shaft_confidence + hand_confidence)
             if cost < best_cost:
@@ -225,6 +237,8 @@ def estimate_path(
         if previous_pass[i].source != "missing":
             continue
         reference, tip = references[i], detection.shaft_tip
+        if tip is not None and at_border(tip, (0, 0, width, height), diagonal):
+            tip = None  # Also for detections saved before tips on the edge were skipped.
         adjacent_tips = [detections[j].shaft_tip for j in (i - 1, i + 1)
                          if 0 <= j < len(path) and previous_pass[j].source != "excluded"]
         tip_agrees = tip is not None and (
