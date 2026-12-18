@@ -340,8 +340,11 @@ def fit_points(path, known, frames, observed, fps, diagonal):
             weights[index - first] *= boost
     base_weights = weights.copy()
 
-    # Fix the visible endpoints and all corrections without resampling the clicks.
-    fixed = sorted({0, count - 1, *(i - first for i in known if path[i].source == "manual")})
+    # Fix the visible endpoints and all corrections without resampling the clicks. An end that
+    # is only a shaft tip is not fixed: the tip is the hosel, beside the head, and pinning it
+    # pulled the line into a dent where the head was lost (Golf_FaceOn_RH 720p: frame 108).
+    ends = [i for i in (0, count - 1) if path[first + i].source != "shaft"]
+    fixed = sorted({*ends, *(i - first for i in known if path[i].source == "manual")})
     free = np.setdiff1d(np.arange(count), fixed, assume_unique=True)
     points = observations.copy()
     if not len(free):
