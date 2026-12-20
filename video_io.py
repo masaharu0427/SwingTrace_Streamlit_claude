@@ -221,11 +221,14 @@ class Trail:
             mask = self.masks[self.phase(index)]
             cv2.polylines(mask, [vertices], False, 255, self.thickness, cv2.LINE_AA, shift=4)
 
-    def composite(self, frame: np.ndarray, sample: Sample, index: int, *, review=False) -> None:
+    def composite(self, frame: np.ndarray, sample: Sample, index: int, *, review=False,
+                  marker=True) -> None:
         for mask, color in ((self.outline, (0, 0, 0)), *zip(self.masks, self.colors)):
             indices = np.nonzero(mask)
             opacity = mask[indices].astype(np.float32)[:, None] / 255.0
             frame[indices] = frame[indices] * (1 - opacity) + np.asarray(color) * opacity
+        if not marker:
+            return
         height, width = frame.shape[:2]
         if (sample.point is None or index > self.end
                 or not (0 <= sample.point[0] < width and 0 <= sample.point[1] < height)):
@@ -288,7 +291,9 @@ def export_video(source: Path, info: VideoInfo, path: list[Sample], target: Path
                         if shaft_plane is not None:
                             shaft_plane.draw(frame, index)
                         trail.extend(index)
-                        trail.composite(frame, sample, index)
+                        # The ring marks the head for checking it while reviewing; in the
+                        # saved video the line's tip already shows where the head is.
+                        trail.composite(frame, sample, index, marker=False)
                         encoder.stdin.write(frame.tobytes())
                         if index % 8 == 0 or index + 1 == info.frames:
                             progress(index + 1, info.frames)

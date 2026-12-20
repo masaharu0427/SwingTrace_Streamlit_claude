@@ -282,6 +282,7 @@ def smooth_path(path: list[Sample], fps: float, width: int, height: int, end: in
         if len(known) < 2:
             continue
         runs = np.split(np.asarray(known), np.flatnonzero(np.diff(known) > long_gap + 1) + 1)
+        runs = _absorb_short_runs(path, [list(map(int, run)) for run in runs])
         fitted_runs = []
         for run in runs:
             run = [int(i) for i in run]
@@ -315,6 +316,30 @@ def smooth_path(path: list[Sample], fps: float, width: int, height: int, end: in
                                   if original.point is not None else
                                   Sample(tuple(map(int, point)), "interpolated", True))
     return updated
+
+
+def _absorb_short_runs(path: list[Sample], runs: list[list[int]], minimum: int = 4,
+                       max_turn: float = 20.0) -> list[list[int]]:
+    """Join a run of a few frames to both neighbors when the head passes it in a straight line.
+
+    Alone it was drawn exactly through its own detections, so their few pixels of jitter and
+    their local direction bent the line mid-backswing (Robert Rock: frames 99-101 between
+    gaps at 92-98 and 102-106). Joined, the smoothing fit straightens it. Where the head turns
+    (at the top, at the ball) the gaps keep being joined by their sides' tangents.
+    """
+    result = [list(run) for run in runs]
+    index = 1
+    while index < len(result) - 1:
+        before, run, after = result[index - 1:index + 2]
+        if len(run) < minimum and len(before) >= 2 and len(after) >= 2:
+            p = lambda i: np.asarray(path[i].point, dtype=float)
+            incoming, outgoing = p(run[0]) - p(before[-1]), p(after[0]) - p(run[-1])
+            norms = np.linalg.norm(incoming) * np.linalg.norm(outgoing)
+            if norms > 0 and np.degrees(np.arccos(np.clip(incoming @ outgoing / norms, -1, 1))) <= max_turn:
+                result[index - 1:index + 2] = [before + run + after]
+                continue
+        index += 1
+    return result
 
 
 def fit_points(path, known, frames, observed, fps, diagonal):
