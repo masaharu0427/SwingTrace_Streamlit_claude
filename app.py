@@ -1,6 +1,7 @@
 """SwingTrace review and export app (NiceGUI version for Hugging Face Spaces)."""
 from __future__ import annotations
 
+import asyncio
 from base64 import b64encode
 from dataclasses import dataclass, field
 import json
@@ -21,7 +22,7 @@ CPU_THREADS = configure_threads()  # Must run before cv2 / numpy / torch are imp
 import cv2  # noqa: E402
 from fastapi import Request  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
-from nicegui import Client, app, run, ui  # noqa: E402
+from nicegui import Client, app, background_tasks, run, ui  # noqa: E402
 
 from motion import fill_blurred_heads  # noqa: E402
 from tracking import Detection, Detector, estimate_path  # noqa: E402
@@ -50,7 +51,7 @@ MEDIA_URL = "/swingtrace-media"
 # Editing state that is written to disk so a reload of the page can restore it.
 SAVED_FIELDS = ("split", "end", "follow_end", "drawing_scope", "trail_style", "shaft_start",
                 "shaft_points", "style_changed", "shaft_changed", "tracking_seconds",
-                "upload_kind", "export_original")
+                "upload_kind", "export_original", "auto_export_pending")
 
 STATUS = {
     "head": "AI検出",
@@ -350,8 +351,45 @@ class Progress:
             raise Cancelled()
 
 
-def start_job(upload: Upload, image_size: int, progress: Progress) -> dict:
-    job_id = uuid4().hex
+@dataclass
+class Work:
+    """Tracking or MP4 export that goes on when the page is left, so a new page can join it."""
+    progress: Progress
+    finished: asyncio.Event = field(default_factory=asyncio.Event)
+    page: object = None  # The page that shows it: the newest one that joined.
+    job: dict | None = None
+    message: tuple[str, str] | None = None
+    discard: bool = False
+
+
+TRACKING: dict[str, Work] = {}
+EXPORTS: dict[str, Work] = {}
+
+
+async def track(work: Work, job_id: str, upload: Upload, image_size: int, settings: dict,
+                previous: dict | None) -> None:
+    """Independent of the page: on a phone it may be gone before the tracking is done."""
+    try:
+        job = await run.io_bound(start_job, upload, image_size, work.progress, job_id)
+        if work.discard:
+            discard_job(job)
+        else:
+            job.update(settings)
+            save_job(job)
+            work.job = job
+            if previous is not None:
+                discard_job(previous)
+    except Cancelled:
+        work.message = ("info", "自動追跡を中止しました。")
+    except Exception as error:
+        work.message = ("error", f"自動追跡を開始または完了できませんでした。{error}")
+    finally:
+        TRACKING.pop(job_id, None)
+        work.finished.set()
+
+
+def start_job(upload: Upload, image_size: int, progress: Progress, job_id: str | None = None) -> dict:
+    job_id = job_id or uuid4().hex
     remove_old_jobs()
     root = JOBS_ROOT / job_id
     root.mkdir(parents=True)
@@ -468,6 +506,7 @@ STYLE = r"""
     --golf-border: #41616a; --golf-text: #eff7f6; --golf-muted: #bfd2d4; --golf-accent: #68e5bd;
     --q-primary: #68e5bd; --q-dark: #172a30; --q-dark-page: #101c21;
 }
+html, body { overscroll-behavior-y: contain; }  /* No reload by pulling down. */
 html, body, body.body--dark { background: var(--golf-bg) !important; color: var(--golf-text); }
 .nicegui-content { padding: 1rem; }
 .st-main { width: 100%; max-width: 1000px; margin: 0 auto; gap: .75rem; }
@@ -916,7 +955,28 @@ SCRIPT = r"""
     });
   }
 
-  window.SwingTrace = {render: renderReview, mountPicker, mountShare};
+  // ---------------- Leaving by mistake (back gesture on Android) ----------------
+  const STORAGE = "swingtrace-job";
+  let ended = false;
+  function remember(id) {
+    try { id ? localStorage.setItem(STORAGE, id) : localStorage.removeItem(STORAGE); } catch { /* private mode */ }
+    history.replaceState(history.state, "", id ? "?job=" + id : location.pathname);
+  }
+  // One extra history entry takes the back gesture. Browsers skip entries made without a
+  // touch, so it is added at the first touch, and again after each time it was used up.
+  function guard() {
+    if (ended || history.state?.swingtraceGuard) return;
+    history.pushState({...history.state, swingtraceGuard: true}, "", location.href);
+  }
+  function start() {
+    addEventListener("click", guard, true);
+    addEventListener("popstate", () => { if (!ended && !history.state?.swingtraceGuard) emitEvent("swingtrace_back", {}); });
+    try { return localStorage.getItem(STORAGE); } catch { return null; }
+  }
+  const finish = () => { ended = true; };
+  const restart = () => location.replace(location.pathname);
+
+  window.SwingTrace = {render: renderReview, mountPicker, mountShare, remember, start, finish, restart};
 })();
 </script>
 """
@@ -985,6 +1045,7 @@ class SwingTracePage:
         self.tracking_message: tuple[str, str] | None = None
         self.export_message: tuple[str, str] | None = None
         self.render_seq = 0
+        self.ended = False
 
     # ---------- helpers ----------
     @property
@@ -1042,7 +1103,28 @@ class SwingTracePage:
         ui.add_body_html(SCRIPT)
         ui.on("swingtrace_review", self.on_review_event)
         ui.on("swingtrace_transfer", self.on_transfer)
-        with ui.column().classes("st-main"):
+        ui.on("swingtrace_back", self.ask_exit)
+        with ui.dialog() as self.exit_dialog, ui.card():
+            ui.label("SwingTraceを終了しますか？").classes("text-lg")
+            caption("動画と解析結果はサーバーから消えます。軌道付きMP4が必要な場合は、先に保存してください。"
+                    "解析中・作成中の処理も止まります。")
+            with ui.row().classes("w-full justify-end"):
+                ui.button("このまま続ける", on_click=self.exit_dialog.close).props("color=primary unelevated")
+                ui.button("終了する", on_click=self.exit).props("outline color=red-3")
+        self.end_screen = ui.column().classes("st-main items-center")
+        with self.end_screen:
+            ui.label("終了しました").classes("st-title")
+            caption("この画面は閉じてかまいません。")
+            ui.button("もう一度使う").props("color=primary unelevated") \
+                .on("click", js_handler="() => window.SwingTrace.restart()")
+        self.end_screen.set_visibility(False)
+        self.main = ui.column().classes("st-main")
+        with self.main:
+            with ui.row().classes("w-full justify-end gap-2"):
+                # Handled in the browser, so it also works when the connection is lost.
+                ui.button("読み込み直す").props("outline dense").classes("px-3") \
+                    .on("click", js_handler="() => location.reload()")
+                ui.button("終了", on_click=self.ask_exit).props("outline dense color=red-3").classes("px-3")
             ui.label("SwingTrace クラブヘッド追跡").classes("st-title")
             caption("スイング動画を選択 → 自動追跡 → MP4を保存")
 
@@ -1086,6 +1168,8 @@ class SwingTracePage:
                     self.slider.on("change", self.on_slider)
                 self.job_controls()
                 self.export_area()
+            divider()
+            ui.button("終了", on_click=self.ask_exit).props("outline color=red-3").classes("w-full")
         ui.timer(0.25, self.poll_progress)
         self.sync_job_visibility()
 
@@ -1550,39 +1634,80 @@ class SwingTracePage:
         upload = self.upload
         if upload is None or self.busy is not None:
             return
-        self.busy = "tracking"
-        self.progress = Progress(text="動画を読み込んでいます…")
         self.tracking_message = None
+        job_id = uuid4().hex
+        work = Work(Progress(text="動画を読み込んでいます…"))
+        settings = {"auto_export_pending": self.auto_export, "drawing_scope": self.scope,
+                    "trail_style": self.style_key}
+        TRACKING[job_id] = work
+        background_tasks.create(track(work, job_id, upload, self.image_size, settings, self.job),
+                                name=f"track {job_id}")
+        await self.join_tracking(job_id, work)
+
+    async def join_tracking(self, job_id: str, work: Work) -> None:
+        """Show running tracking, started by this page or by one that was left."""
+        work.page = self
+        self.busy, self.progress = "tracking", work.progress
+        self.remember(job_id)
         self.refresh_all()
-        image_size = self.image_size
-        try:
-            new_job = await run.io_bound(start_job, upload, image_size, self.progress)
-        except Cancelled:
-            self.tracking_message = ("info", "自動追跡を中止しました。")
-            new_job = None
-        except Exception as error:
-            self.tracking_message = ("error", f"自動追跡を開始または完了できませんでした。{error}")
-            new_job = None
-        finally:
-            self.busy = None
-        if not self.alive():
+        await work.finished.wait()
+        self.busy = None
+        if work.page is not self or self.ended or not self.alive():
             return
-        if new_job is not None:
-            if self.job is not None:
-                discard_job(self.job)
-            new_job["auto_export_pending"] = self.auto_export
-            new_job["drawing_scope"] = self.scope
-            new_job["trail_style"] = self.style_key
-            self.job = new_job
-            self.js(f"history.replaceState(null, '', '?job={new_job['id']}')")
+        self.tracking_message = work.message
+        if work.job is not None:
+            self.job = work.job
+            self.apply_job_settings()
+        else:
+            self.remember(self.job["id"] if self.job is not None else None)
         await self.after_change()
+
+    def remember(self, job_id: str | None) -> None:
+        """Keep the job in the address and in the browser: inside huggingface.co the address
+        of the app is lost when the page is left."""
+        self.js(f"window.SwingTrace.remember({json.dumps(job_id)})")
+
+    def apply_job_settings(self) -> None:
+        job = self.job
+        if job.get("drawing_scope") in ("stop", "follow"):
+            self.scope = job["drawing_scope"]
+            self.scope_radio.set_value(self.scope)
+        if "trail_style" in job:
+            self.before, self.after, self.thickness = job["trail_style"]
+            self.before_input.set_value(self.before)
+            self.after_input.set_value(self.after)
+            self.thickness_slider.set_value(self.thickness)
+
+    # ---------- leaving ----------
+    def ask_exit(self, _=None) -> None:
+        if not self.ended:
+            self.exit_dialog.open()
+
+    async def exit(self) -> None:
+        """Stop running work, remove the video from the server and show a closing screen."""
+        if self.ended:
+            return
+        self.ended = True
+        self.exit_dialog.close()
+        job, upload, self.job, self.upload = self.job, self.upload, None, None
+        for work in [w for w in (*TRACKING.values(), *EXPORTS.values()) if w.page is self]:
+            work.discard = True  # Its files are removed when it has stopped.
+            work.progress.cancel.set()
+        if job is not None and job["id"] not in EXPORTS:
+            discard_job(job)
+        self.remember(None)
+        self.js("window.SwingTrace.finish()")
+        self.main.set_visibility(False)
+        self.end_screen.set_visibility(True)
+        if upload is not None and self.busy != "tracking":
+            rmtree(upload.path.parent, ignore_errors=True)
 
     async def maybe_export(self) -> None:
         await self.export(requested=False)
 
     async def export(self, *, requested: bool) -> None:
         job = self.job
-        if job is None or self.busy is not None:
+        if job is None or self.busy is not None or job["id"] in EXPORTS:
             return
         d = derive(job, self.scope)
         auto_requested = d.can_export and job.pop("auto_export_pending", False)
@@ -1597,6 +1722,7 @@ class SwingTracePage:
             return
         self.busy = "export"
         self.progress = Progress(text="軌道付き動画を書き出しています…", value=0.0)
+        work = EXPORTS[job["id"]] = Work(self.progress, page=self)
         self.export_message = None
         self.refresh_all()
         target = job["source"].with_name("swingtrace.mp4")
@@ -1636,8 +1762,15 @@ class SwingTracePage:
             self.export_message = ("error", f"MP4を作成できませんでした。{error}")
         finally:
             self.busy = None
-        save_job(job)
-        self.refresh_all()
+            work.message = self.export_message
+            if work.discard:
+                discard_job(job)
+            else:
+                save_job(job)
+            EXPORTS.pop(job["id"], None)
+            work.finished.set()
+        if not self.ended:
+            self.refresh_all()
 
     # ---------- startup ----------
     async def start(self, job_id: str | None) -> None:
@@ -1646,24 +1779,41 @@ class SwingTracePage:
         except TimeoutError:
             return
         self.mount_picker()
+        from_address = job_id is not None
+        try:
+            stored = await self.client.run_javascript("window.SwingTrace.start()", timeout=10)
+        except TimeoutError:
+            stored = None
+        if job_id is None:
+            job_id = stored if isinstance(stored, str) and JOB_ID.fullmatch(stored) else None
         if job_id is None:
             return
+        if job_id in TRACKING:
+            self.notify("解析を続けています")
+            await self.join_tracking(job_id, TRACKING[job_id])
+            return
+        work = EXPORTS.get(job_id)
+        if work is not None:
+            # Another page of the same browser started it and was left.
+            work.page = self
+            self.busy, self.progress = "tracking", work.progress
+            self.refresh_all()
+            await work.finished.wait()
+            self.busy = None
+            self.export_message = work.message
+            if self.ended or not self.alive():
+                return
         restored = restore_job(job_id)
         if restored is None:
-            self.js("history.replaceState(null, '', location.pathname)")
-            self.tracking_message = ("info", "前回の編集データは保存期間（24時間）を過ぎたか、"
-                                             "サーバーの再起動で消えたため復元できませんでした。")
-            self.track_area.refresh()
+            self.remember(None)
+            if from_address:
+                self.tracking_message = ("info", "前回の編集データは保存期間（24時間）を過ぎたか、"
+                                                 "サーバーの再起動で消えたため復元できませんでした。")
+            self.refresh_all()
             return
         self.job = restored
-        if restored.get("drawing_scope") in ("stop", "follow"):
-            self.scope = restored["drawing_scope"]
-            self.scope_radio.set_value(self.scope)
-        if "trail_style" in restored:
-            self.before, self.after, self.thickness = restored["trail_style"]
-            self.before_input.set_value(self.before)
-            self.after_input.set_value(self.after)
-            self.thickness_slider.set_value(self.thickness)
+        self.remember(job_id)
+        self.apply_job_settings()
         self.notify("編集中のデータを復元しました")
         await self.after_change()
 

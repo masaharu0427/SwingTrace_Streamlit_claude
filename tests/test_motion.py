@@ -1,4 +1,5 @@
 """Blurred heads found from motion (run: python -m pytest tests)."""
+import json
 from pathlib import Path
 import sys
 
@@ -54,3 +55,18 @@ def test_line_runs_through_the_blurred_head():
         assert np.linalg.norm(np.subtract(line[index].point, head)) < 55, index
     # The head hidden behind the player at 191 is not the end of the downswing.
     assert timing.end == 195, timing
+
+
+def test_legs_followed_from_the_ball_do_not_cancel_the_head():
+    """Streaks as found with OpenCV 4.11, the version on the Space, where 188-190 were lost."""
+    recorded_streaks = json.loads((Path(__file__).with_name("data")
+                                   / "faceon_rh_1797507544125_streaks.json").read_text())
+    streaks = {int(i): [(np.array(s[:2]), np.array(s[2:4]), s[4]) for s in hits]
+               for i, hits in recorded_streaks.items()}
+    path = [Sample(None, "missing", True) for _ in range(196)]
+    path[184], path[185] = Sample((305, 340), "head"), Sample((267, 321), "head")
+    path[195] = Sample((801, 1393), "head")
+    found = _track(path, streaks, {193: (736, 1309)}, 185, 195, INFO)
+    for index, head in {186: (225, 326), 188: (205, 390), 189: (215, 440), 190: (285, 600)}.items():
+        assert index in found, found
+        assert np.linalg.norm(np.subtract(found[index], head)) < 60, found
