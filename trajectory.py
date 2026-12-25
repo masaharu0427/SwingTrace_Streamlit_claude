@@ -49,7 +49,7 @@ def estimate_timing(path: list[Sample], fps: float, height: int, width: int | No
         split = first + find_turnaround(x / width, y / height, int(top), impact, lift / height, fps)
         near_impact = np.flatnonzero(y[impact:] >= y[top] + 0.90 * lift)
         impact_frame = first + impact + (int(near_impact[0]) if len(near_impact) else 0)
-        end = find_occlusion_end(path, impact_frame, split, fps)
+        end = find_occlusion_end(path, impact_frame, split, fps, lowest=y[top] + 0.60 * lift)
         return Timing(split, end if end is not None else fallback.end, end is not None, first + int(top))
     return fallback
 
@@ -128,7 +128,8 @@ def _sideways(x: np.ndarray, y: np.ndarray, top: int, impact: int, lift: float, 
     return best if side * (x[best] - x[top]) >= 0.004 else top
 
 
-def find_occlusion_end(path: list[Sample], impact: int, split: int, fps: float) -> int | None:
+def find_occlusion_end(path: list[Sample], impact: int, split: int, fps: float,
+                       lowest: float = -np.inf) -> int | None:
     # Shaft estimates and interpolated points can remain available while the head is hidden.
     direct = {i for i, sample in enumerate(path)
               if sample.point is not None and sample.source in ("head", "manual")}
@@ -138,7 +139,9 @@ def find_occlusion_end(path: list[Sample], impact: int, split: int, fps: float) 
     latest = impact + round(fps * 0.45)
     for left, right in zip(visible, [*visible[1:], len(path)]):
         first_hidden = left + 1
-        if earliest <= first_hidden <= latest and right - first_hidden >= gap_size:
+        # Hidden while still high: the head is passing behind the player on the way down.
+        if (earliest <= first_hidden <= latest and right - first_hidden >= gap_size
+                and path[left].point[1] >= lowest):
             return left
     return None
 
@@ -360,6 +363,9 @@ def _absorb_short_runs(path: list[Sample], runs: list[list[int]], minimum: int =
     return result
 
 
+RELAX = 40  # How much weaker the smoothing gets where the head moves a full diagonal per second.
+
+
 def fit_points(path, known, frames, observed, fps, diagonal):
     first, count = int(frames[0]), len(frames)
     local_known = np.asarray(known) - first
@@ -396,7 +402,19 @@ def fit_points(path, known, frames, observed, fps, diagonal):
     difference = diags([-1., 3., -3., 1.], [0, 1, 2, 3],
                        shape=(count - 3, count), format="csc")
     strength = 110 * np.clip(fps / 30, 0.65, 6) ** 6
-    stiffness = strength * (difference.T @ difference)
+    # On the way down the head speeds up several times over within a few frames. Smoothing that
+    # away put the line up to 140 px from the head there, so it is relaxed where the head
+    # itself was seen moving that fast (not from shaft tips, whose jumps need smoothing).
+    fast = np.zeros(count)
+    for (a, b), step, start, finish in zip(zip(known, known[1:]), np.diff(local_known),
+                                           observed, observed[1:]):
+        if step <= 2 and path[a].source == path[b].source == "head":
+            speed = np.linalg.norm(finish - start) / step * fps / diagonal
+            fast[a - first:b - first + 1] = np.maximum(
+                fast[a - first:b - first + 1], np.clip((speed - 0.6) / 0.4, 0, 1))
+    window = np.maximum.reduce([fast[k:count - 3 + k] for k in range(4)])
+    relaxed = diags(1 / (1 + RELAX * window), format="csc")
+    stiffness = strength * (difference.T @ relaxed @ difference)
     fixed_term = stiffness[free, :][:, fixed] @ points[fixed]
     free_stiffness = stiffness[free, :][:, free]
 

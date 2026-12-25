@@ -23,6 +23,7 @@ from fastapi import Request  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
 from nicegui import Client, app, run, ui  # noqa: E402
 
+from motion import fill_blurred_heads  # noqa: E402
 from tracking import Detection, Detector, estimate_path  # noqa: E402
 from trajectory import estimate_timing, render_trajectory  # noqa: E402
 from video_io import (  # noqa: E402
@@ -391,6 +392,12 @@ def start_job(upload: Upload, image_size: int, progress: Progress) -> dict:
             progress.check()
 
         detections = analyze(source, info, detector, image_size, step)
+        progress.text = "ぶれたヘッドの位置を映像の動きから探しています…"
+        try:
+            detections = fill_blurred_heads(source, info, detections)
+        except (cv2.error, ValueError, IndexError) as error:
+            print(f"[SwingTrace] ぶれたヘッドの補完を省略しました: {error}", flush=True)
+        progress.check()
         finished = time.monotonic()
         print(f"[SwingTrace] {info.width}x{info.height} {info.fps:g}fps {info.frames}コマ: "
               f"読み込み {loaded - started:.1f}s / モデル準備 {tracking_started - loaded:.1f}s / "

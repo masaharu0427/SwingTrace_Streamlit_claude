@@ -16,7 +16,7 @@ license: agpl-3.0
 ## Hugging Face Spaces で動かす
 
 1. [Hugging Face](https://huggingface.co/new-space) で新しい Space を作成し、SDK に **Docker**（Blank）、ハードウェアに無料の **CPU basic** を選びます。
-2. このリポジトリの中身（`app.py`、`tracking.py`、`trajectory.py`、`video_io.py`、`requirements.txt`、`Dockerfile`、`README.md` など）を Space のリポジトリへそのまま入れます。GitHub から同期する場合も、フォルダー構成は変えないでください。
+2. このリポジトリの中身（`app.py`、`tracking.py`、`trajectory.py`、`motion.py`、`video_io.py`、`requirements.txt`、`Dockerfile`、`README.md` など）を Space のリポジトリへそのまま入れます。GitHub から同期する場合も、フォルダー構成は変えないでください。
 3. Space が `Dockerfile` からイメージをビルドし、ポート 7860 でアプリを起動します。この README 先頭の設定（`sdk: docker`、`app_port: 7860`）が Space の設定として読み込まれます。Secrets や API キーの登録は不要です。
 4. ビルド時に約40 MBの学習済み重みを公開GitHubから取得します。取得できなかった場合は、初回の自動追跡時に取得します。
 
@@ -105,3 +105,11 @@ macOS・Linux では `python3.12 -m venv .venv`、`.venv/bin/python -m pip insta
 - 切り返しからボールまでヘッドを見失ったとき、線がヘッドより最大約430 px先行していました（同186〜192コマ目）。トップではゆっくり、ボール付近で速くなるようにつなぎます。
 - 追跡したシャフトの先端が、ヘッドではなくネックに寄るずれも補正します（同120〜123コマ目）。
 - テスト: `tests/test_head_outside_and_grip_end.py`（検出結果 `tests/data/faceon_rh_1797507544125_detections.csv`）
+
+## ぶれたヘッドを映像の動きから見つける
+
+- 切り返しからボールまでの途中では、ヘッドがぶれて白い筋になり、AIが5〜10コマ続けて検出できません。その間の線は推定で、ヘッドの外側（上方）を通ることが多くありました（Golf_FaceOn_RH_1797507544125：186〜192コマ目、IMG_3661：241〜247コマ目）。
+- 前後のコマと比べて動いた部分からクラブの筋を取り出し、先端をヘッドの位置として使います（`motion.py`）。トップからインパクトまでで、AIがヘッドを見失った区間だけが対象です。体と重なって見分けられないコマと、画面の端で切れたコマは使わず、これまでどおり前後からつなぎます。
+- ヘッドが実際に急加速する区間では、線の平滑化を弱めます。
+- 見つけた位置は「要確認」の印が付きます。以前に解析した結果には反映されないため、動画を解析し直してください。
+- テスト: `tests/test_motion.py`
