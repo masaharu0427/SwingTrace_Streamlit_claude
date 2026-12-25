@@ -268,6 +268,8 @@ def estimate_path(
 
     _move_tips_to_head(path, detections, from_tip, fps, width, height, diagonal)
 
+    _follow_shaft_boxes(path, detections, width, height, diagonal)
+
     gap_span = max(1, round(fps * 0.14))
     anchors = [i for i, sample in enumerate(path) if sample.point is not None or sample.source == "excluded"]
     for left, right in zip(anchors, anchors[1:]):
@@ -309,6 +311,8 @@ def _move_tips_to_head(path: list[Sample], detections: list[Detection], from_tip
             index += step
         if len(found) < 2:
             return None
+        if len(found) == 3 and np.linalg.norm(np.subtract(found[2], np.median(found, axis=0))) > 0.01 * diagonal:
+            found.pop()  # One bad tip two frames away must not cancel the two that agree.
         median = np.median(found, axis=0)
         spread = max(np.linalg.norm(np.subtract(found, median), axis=1))
         if np.linalg.norm(median) > 0.04 * diagonal or spread > 0.01 * diagonal:
@@ -332,3 +336,55 @@ def _move_tips_to_head(path: list[Sample], detections: list[Detection], from_tip
             x, y = np.rint(np.add(path[index].point, shift)).astype(int)
             path[index] = Sample((min(width - 1, max(0, int(x))), min(height - 1, max(0, int(y)))),
                                  "shaft", True)
+
+
+def _follow_shaft_boxes(path: list[Sample], detections: list[Detection],
+                        width: int, height: int, diagonal: float) -> None:
+    """Keep following the club end of the shaft box where no tip was accepted.
+
+    A tip needs a detected grip and must not lie on the image edge. Early in the downswing
+    both can fail for many frames while the shaft is still found in each one (IMG_3661:
+    231-240, hands blurred and the head just at the left edge). The line then cut straight
+    across from the top while the head was still far behind it.
+
+    Starting from an accepted position that is a corner of its own shaft box, the same corner
+    is followed from frame to frame. A corner on the image edge is used only while the box
+    does not get shorter: a shorter one means that the head has left the picture. A box that
+    suddenly gets longer has merged with something else, such as a wire.
+    """
+    def corner(box: Box, which: tuple[int, int]) -> Point:
+        return box[0 if which[0] == 0 else 2], box[1 if which[1] == 0 else 3]
+
+    def length(box: Box) -> float:
+        return distance((box[0], box[1]), (box[2], box[3]))
+
+    for step in (1, -1):
+        index = 0 if step == 1 else len(path) - 1
+        while 0 <= index + step < len(path):
+            start, index = index, index + step
+            if path[start].source not in ("head", "shaft") or path[index].source != "missing":
+                continue
+            ends = [(distance(path[start].point, corner(box, (h, v))), (h, v), box)
+                    for box in detections[start].shafts for h in (0, 1) for v in (0, 1)]
+            if not ends:
+                continue
+            error, which, box = min(ends)
+            if error > 0.02 * diagonal:
+                continue
+            point, longest = corner(box, which), length(box)
+            while 0 <= index < len(path) and path[index].source == "missing":
+                following = [(distance(point, corner(other, which)), other)
+                             for other in detections[index].shafts
+                             if 0.6 * length(box) <= length(other) <= 1.3 * length(box)]
+                if not following:
+                    break
+                moved, other = min(following)
+                target = corner(other, which)
+                on_edge = (min(target[0], target[1], width - target[0], height - target[1])
+                           < 0.004 * diagonal)
+                if moved > 0.045 * diagonal or (on_edge and length(other) < 0.95 * longest):
+                    break
+                point, box, longest = target, other, max(longest, length(other))
+                path[index] = Sample((min(width - 1, max(0, point[0])),
+                                      min(height - 1, max(0, point[1]))), "shaft", True)
+                index += step
