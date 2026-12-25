@@ -1,7 +1,7 @@
 """Inference with the original SwingTrace weights and editable 2-D trajectory."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import file_digest, sha256
 from pathlib import Path
 import os
@@ -196,6 +196,7 @@ def estimate_path(
         return round(a[0] + (b[0] - a[0]) * ratio), round(a[1] + (b[1] - a[1]) * ratio)
 
     diagonal = float(np.hypot(width, height))
+    detections = _fix_swapped_tips(detections, diagonal)
     path = [Sample(clip(d.head), "head", d.confidence < 0.5)
             if d.head is not None and d.confidence >= STRONG_HEAD
             else Sample(None, "missing", True) for d in detections]
@@ -268,7 +269,7 @@ def estimate_path(
 
     _move_tips_to_head(path, detections, from_tip, fps, width, height, diagonal)
 
-    _follow_shaft_boxes(path, detections, width, height, diagonal)
+    _follow_shaft_boxes(path, detections, fps, width, height, diagonal)
 
     gap_span = max(1, round(fps * 0.14))
     anchors = [i for i, sample in enumerate(path) if sample.point is not None or sample.source == "excluded"]
@@ -338,7 +339,15 @@ def _move_tips_to_head(path: list[Sample], detections: list[Detection], from_tip
                                  "shaft", True)
 
 
-def _follow_shaft_boxes(path: list[Sample], detections: list[Detection],
+def _box_length(box: Box) -> float:
+    return distance((box[0], box[1]), (box[2], box[3]))
+
+
+def _box_corner(box: Box, which: tuple[int, int]) -> Point:
+    return box[2 if which[0] else 0], box[3 if which[1] else 1]
+
+
+def _follow_shaft_boxes(path: list[Sample], detections: list[Detection], fps: float,
                         width: int, height: int, diagonal: float) -> None:
     """Keep following the club end of the shaft box where no tip was accepted.
 
@@ -348,43 +357,131 @@ def _follow_shaft_boxes(path: list[Sample], detections: list[Detection],
     across from the top while the head was still far behind it.
 
     Starting from an accepted position that is a corner of its own shaft box, the same corner
-    is followed from frame to frame. A corner on the image edge is used only while the box
-    does not get shorter: a shorter one means that the head has left the picture. A box that
-    suddenly gets longer has merged with something else, such as a wire.
+    is followed from frame to frame, across single frames without a box. A corner cut off by
+    the image edge is followed but not used: the head is somewhere outside, and using the cut
+    drew a line along the edge (Golf_FaceOn_RH_1797507544125: 124-136). Those frames are
+    joined from both sides instead, so the line leaves the picture and comes back.
+    A box that suddenly gets longer has merged with something else, such as a wire.
     """
-    def corner(box: Box, which: tuple[int, int]) -> Point:
-        return box[0 if which[0] == 0 else 2], box[1 if which[1] == 0 else 3]
-
-    def length(box: Box) -> float:
-        return distance((box[0], box[1]), (box[2], box[3]))
-
+    followed = set()
     for step in (1, -1):
-        index = 0 if step == 1 else len(path) - 1
-        while 0 <= index + step < len(path):
-            start, index = index, index + step
-            if path[start].source not in ("head", "shaft") or path[index].source != "missing":
+        for start in (range(len(path)) if step == 1 else range(len(path) - 1, -1, -1)):
+            index = start + step
+            if (path[start].source not in ("head", "shaft") or not 0 <= index < len(path)
+                    or path[index].source != "missing"):
                 continue
-            ends = [(distance(path[start].point, corner(box, (h, v))), (h, v), box)
+            ends = [(distance(path[start].point, _box_corner(box, (h, v))), (h, v), box)
                     for box in detections[start].shafts for h in (0, 1) for v in (0, 1)]
             if not ends:
                 continue
             error, which, box = min(ends)
             if error > 0.02 * diagonal:
                 continue
-            point, longest = corner(box, which), length(box)
-            while 0 <= index < len(path) and path[index].source == "missing":
-                following = [(distance(point, corner(other, which)), other)
+            last = start
+            while (0 <= index < len(path) and path[index].source == "missing"
+                   and abs(index - last) <= 2):
+                following = [(distance(_box_corner(box, which), _box_corner(other, which)), other)
                              for other in detections[index].shafts
-                             if 0.6 * length(box) <= length(other) <= 1.3 * length(box)]
-                if not following:
-                    break
-                moved, other = min(following)
-                target = corner(other, which)
-                on_edge = (min(target[0], target[1], width - target[0], height - target[1])
-                           < 0.004 * diagonal)
-                if moved > 0.045 * diagonal or (on_edge and length(other) < 0.95 * longest):
-                    break
-                point, box, longest = target, other, max(longest, length(other))
-                path[index] = Sample((min(width - 1, max(0, point[0])),
-                                      min(height - 1, max(0, point[1]))), "shaft", True)
+                             if 0.6 * _box_length(box) <= _box_length(other) <= 1.3 * _box_length(box)]
+                if following:
+                    moved, other = min(following)
+                    if moved > 0.06 * diagonal:
+                        break
+                    box, last = other, index
+                    x, y = _box_corner(box, which)
+                    if min(x, y, width - x, height - y) >= 0.002 * diagonal:
+                        path[index] = Sample((x, y), "shaft", True)
+                        followed.add(index)
                 index += step
+    _move_followed_to_head(path, detections, followed, fps, width, height, diagonal)
+
+
+def _move_followed_to_head(path: list[Sample], detections: list[Detection], followed: set[int],
+                           fps: float, width: int, height: int, diagonal: float) -> None:
+    """Shift followed shaft ends from the hosel onto the head, as _move_tips_to_head does.
+
+    No frame right next to them shows both, so the offset is taken from the nearest such
+    frames on each side within about half a second, and only when both sides agree
+    (Golf_FaceOn_RH_1797507544125: 120-123 were a dent of about 60 px in the backswing).
+    """
+    known = {i: np.subtract(sample.point, detections[i].shaft_tip)
+             for i, sample in enumerate(path)
+             if sample.source == "head" and detections[i].shaft_tip is not None
+             and not at_border(detections[i].shaft_tip, (0, 0, width, height), diagonal)}
+    reach = round(0.55 * fps)
+
+    def side(frames: list[int]) -> tuple[float, np.ndarray] | None:
+        values = [known[i] for i in frames[:3]]
+        if len(values) < 2:
+            return None
+        median = np.median(values, axis=0)
+        if (np.linalg.norm(median) > 0.04 * diagonal
+                or max(np.linalg.norm(np.subtract(values, median), axis=1)) > 0.01 * diagonal):
+            return None
+        return float(np.mean(frames[:3])), median
+
+    ordered = sorted(followed)
+    runs = np.split(np.asarray(ordered, dtype=int), np.flatnonzero(np.diff(ordered) > 2) + 1) \
+        if ordered else []
+    for run in runs:
+        first, last = int(run[0]), int(run[-1])
+        before = side(sorted((i for i in known if first - reach <= i < first), reverse=True))
+        after = side(sorted(i for i in known if last < i <= last + reach))
+        if before is None or after is None or np.linalg.norm(before[1] - after[1]) > 0.025 * diagonal:
+            continue
+        for index in map(int, run):
+            ratio = (index - before[0]) / (after[0] - before[0])
+            x, y = np.rint(path[index].point + before[1] * (1 - ratio) + after[1] * ratio).astype(int)
+            path[index] = Sample((min(width - 1, max(0, int(x))), min(height - 1, max(0, int(y)))),
+                                 "shaft", True)
+
+
+def _fix_swapped_tips(detections: list[Detection], diagonal: float) -> list[Detection]:
+    """Use one end of the shaft while its box stays in place.
+
+    With the club behind the player's head at the top, the hands are detected near either end
+    of the shaft in turn, and the tip jumped to the grip and back (Golf_FaceOn_RH_1797507544125:
+    160-172). The club cannot turn end for end while its box hardly moves, so when the tip is
+    at the same end at the start and the finish of such a stretch, that end is used throughout.
+    """
+    result = list(detections)
+
+    def tip_end(index: int):
+        tip = detections[index].shaft_tip
+        for box in detections[index].shafts:
+            for which in ((0, 0), (0, 1), (1, 0), (1, 1)):
+                if tip is not None and _box_corner(box, which) == tip:
+                    return which, box
+        return None
+
+    def settle(track: dict[int, Box]) -> None:
+        tips = {i: found[0] for i in track if (found := tip_end(i)) is not None}
+        if len(tips) < 3:
+            return
+        ordered = list(tips.values())
+        end = ordered[0]
+        other = (1 - end[0], 1 - end[1])
+        if ordered[-1] != end or other not in ordered or 3 * ordered.count(end) < len(ordered):
+            return
+        for i, which in tips.items():
+            if which == other:
+                result[i] = replace(detections[i], shaft_tip=_box_corner(track[i], end))
+
+    track: dict[int, Box] = {}
+    for index, detection in enumerate(detections):
+        found = tip_end(index)
+        if track:
+            box = track[index - 1]
+            near = [(distance(box[:2], other[:2]) + distance(box[2:], other[2:]), other)
+                    for other in detection.shafts
+                    if distance(box[:2], other[:2]) <= 0.03 * diagonal
+                    and distance(box[2:], other[2:]) <= 0.03 * diagonal]
+            if near:
+                track[index] = min(near)[1]
+                continue
+            settle(track)
+            track = {}
+        if found is not None:
+            track = {index: found[1]}
+    settle(track)
+    return result

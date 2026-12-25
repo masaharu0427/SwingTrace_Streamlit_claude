@@ -43,7 +43,8 @@ def estimate_timing(path: list[Sample], fps: float, height: int, width: int | No
         if not len(descent):
             continue
         impact = top + 1 + int(descent[0])
-        if not np.any(np.abs(valid - (top + first)) <= max(1, round(fps * 0.08))):
+        if (not np.any(np.abs(valid - (top + first)) <= max(1, round(fps * 0.08)))
+                and not _above_picture(path, valid, top + first, height)):
             continue
         split = first + find_turnaround(x / width, y / height, int(top), impact, lift / height, fps)
         near_impact = np.flatnonzero(y[impact:] >= y[top] + 0.90 * lift)
@@ -51,6 +52,13 @@ def estimate_timing(path: list[Sample], fps: float, height: int, width: int | No
         end = find_occlusion_end(path, impact_frame, split, fps)
         return Timing(split, end if end is not None else fallback.end, end is not None, first + int(top))
     return fallback
+
+
+def _above_picture(path: list[Sample], valid: np.ndarray, top: int, height: int) -> bool:
+    """No position near the top, because the head left through the upper edge and came back."""
+    before, after = valid[valid < top], valid[valid > top]
+    return bool(len(before) and len(after)
+                and max(path[before[-1]].point[1], path[after[0]].point[1]) < 0.05 * height)
 
 
 def find_turnaround(x: np.ndarray, y: np.ndarray, top: int, impact: int, lift: float, fps: float) -> int:
@@ -251,12 +259,22 @@ def bridge_gap(p0, p1, t0, t1, left: int, right: int, width: int, height: int,
     # curve backwards (below and past the ball): keep only the part of each tangent along the gap.
     chord = (p1 - p0) / max(np.linalg.norm(p1 - p0), 1e-6)
     tangents = [v - min(0.0, float(v @ chord)) * chord for v in tangents]
-    if arrival is not None and t1 is not None and float(np.asarray(t1) @ chord) < 0:
-        # The far side is at the ball and the next frame already shows the head going back
-        # up, so its direction says nothing about how the head came in. It comes back to
-        # the ball along the line it left it in, lagging at the top and swinging out late
-        # (Golf_FaceOn_RH: frames 103-112).
-        tangents[1] = -arrival * 2.4 * np.linalg.norm(mean_velocity)
+    if arrival is not None and t1 is not None:
+        t1, mean_speed = np.asarray(t1, dtype=float), np.linalg.norm(mean_velocity)
+        speed = float(np.linalg.norm(t1))
+        if float(t1 @ chord) < 0:
+            # The far side is at the ball and the next frame already shows the head going back
+            # up, so its direction says nothing about how the head came in. It comes back to
+            # the ball along the line it left it in, lagging at the top and swinging out late
+            # (Golf_FaceOn_RH: frames 103-112).
+            tangents[1] = -arrival * 2.4 * mean_speed
+        elif speed < 0.5 * mean_speed and float(t1 @ -arrival) > 0.8 * speed:
+            # Coming in along that line, but far slower than on average over the gap, which a
+            # head at the ball never is: the direction is right, the speed is not. The line
+            # then ran up to 430 px ahead of the head halfway down
+            # (Golf_FaceOn_RH_1797507544125: frames 186-192).
+            direction = t1 / speed + chord
+            tangents[1] = direction / np.linalg.norm(direction) * 2.4 * mean_speed
     if along_start:
         # Right after impact the head leaves the ball upwards, not in the direction it came
         # in, so the speed at impact says nothing about the sideways direction.
