@@ -148,17 +148,44 @@ def _track(path, streaks, tips, left: int, right: int, info) -> dict[int, tuple[
                     or (tip is not None and distance(tip, center) > 0.05 * diagonal)):
                 break  # Lost, or something else than the club whose shaft was detected here.
             reach = 0.04 * diagonal
+            step_length, previous = np.linalg.norm(center - last), np.linalg.norm(velocity)
+            if previous > 0.04 * diagonal and step_length < 0.3 * previous:
+                break  # The head does not stop from one frame to the next: this is the player.
             velocity, last = center - last, center
             # Cut off by the image edge: the head itself is outside.
             if min(*end, info.width - 1 - end[0], info.height - 1 - end[1]) >= 0.003 * diagonal:
                 found[index] = center
         sides.append(found)
-    forward, backward = sides
-    result = {}
-    for index in {*forward, *backward}:
-        a, b = forward.get(index), backward.get(index)
-        if a is not None and b is not None and np.linalg.norm(a - b) > 0.02 * diagonal:
-            continue  # The two sides follow different things.
-        x, y = np.rint(a if a is not None else b).astype(int)
-        result[index] = (int(x), int(y))
-    return result
+    return _join(path[left].point, path[right].point, left, right, *sides, diagonal)
+
+
+def _join(start, stop, left: int, right: int, forward: dict, backward: dict,
+          diagonal: float) -> dict[int, tuple[int, int]]:
+    """Use the forward track up to one frame and the backward track from a later one.
+
+    One of them may have gone over to the player's legs or hands behind the point where the
+    club passes the body. Dropping every frame where they disagree also lost the correct ones
+    (Golf_FaceOn_RH_1797507544125: 188-190), so the change is made where the head keeps its
+    speed and direction best.
+    """
+    ahead = [(left, np.asarray(start, dtype=float)), *sorted(forward.items())]
+    behind = [*sorted(backward.items()), (right, np.asarray(stop, dtype=float))]
+    best, used = None, ([], [])
+    for m in range(1, len(ahead) + 1):
+        for n in range(len(behind)):
+            (a, p), (b, q) = ahead[m - 1], behind[n]
+            if b <= a:
+                continue
+            speeds = []
+            if m > 1:
+                speeds.append((p - ahead[m - 2][1]) / (a - ahead[m - 2][0]))
+            if n + 1 < len(behind):
+                speeds.append((behind[n + 1][1] - q) / (behind[n + 1][0] - b))
+            jump = (q - p) / (b - a)
+            change = np.linalg.norm(jump - np.mean(speeds, axis=0)) if speeds else np.linalg.norm(jump)
+            frames = {i for i, _ in ahead[1:m]} | {i for i, _ in behind[n:-1]}
+            unused = len(set(forward) | set(backward)) - len(frames)
+            cost = change + 0.03 * diagonal * unused
+            if best is None or cost < best:
+                best, used = cost, (ahead[1:m], behind[n:-1])
+    return {i: (int(round(p[0])), int(round(p[1]))) for part in used for i, p in part}

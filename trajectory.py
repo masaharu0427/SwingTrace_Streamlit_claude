@@ -412,6 +412,14 @@ def fit_points(path, known, frames, observed, fps, diagonal):
             speed = np.linalg.norm(finish - start) / step * fps / diagonal
             fast[a - first:b - first + 1] = np.maximum(
                 fast[a - first:b - first + 1], np.clip((speed - 0.6) / 0.4, 0, 1))
+        elif step <= 3 and {path[a].source, path[b].source} == {"head", "shaft"}:
+            # Just before the ball the head covers so much ground that being a hosel's width
+            # off matters less than being a frame late (Golf_FaceOn_RH_1797507544125: 193).
+            speed = np.linalg.norm(finish - start) / step * fps / diagonal
+            if speed > 2:
+                fast[a - first:b - first + 1] = 1
+                base_weights[[a - first, b - first]] = np.maximum(base_weights[[a - first, b - first]], 2)
+    weights = base_weights.copy()
     window = np.maximum.reduce([fast[k:count - 3 + k] for k in range(4)])
     relaxed = diags(1 / (1 + RELAX * window), format="csc")
     stiffness = strength * (difference.T @ relaxed @ difference)
