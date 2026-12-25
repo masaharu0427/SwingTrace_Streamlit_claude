@@ -43,14 +43,22 @@ def estimate_timing(path: list[Sample], fps: float, height: int, width: int | No
         if not len(descent):
             continue
         impact = top + 1 + int(descent[0])
-        if not np.any(np.abs(valid - (top + first)) <= max(1, round(fps * 0.08))):
+        if (not np.any(np.abs(valid - (top + first)) <= max(1, round(fps * 0.08)))
+                and not _above_picture(path, valid, top + first, height)):
             continue
         split = first + find_turnaround(x / width, y / height, int(top), impact, lift / height, fps)
         near_impact = np.flatnonzero(y[impact:] >= y[top] + 0.90 * lift)
         impact_frame = first + impact + (int(near_impact[0]) if len(near_impact) else 0)
-        end = find_occlusion_end(path, impact_frame, split, fps)
+        end = find_occlusion_end(path, impact_frame, split, fps, lowest=y[top] + 0.60 * lift)
         return Timing(split, end if end is not None else fallback.end, end is not None, first + int(top))
     return fallback
+
+
+def _above_picture(path: list[Sample], valid: np.ndarray, top: int, height: int) -> bool:
+    """No position near the top, because the head left through the upper edge and came back."""
+    before, after = valid[valid < top], valid[valid > top]
+    return bool(len(before) and len(after)
+                and max(path[before[-1]].point[1], path[after[0]].point[1]) < 0.05 * height)
 
 
 def find_turnaround(x: np.ndarray, y: np.ndarray, top: int, impact: int, lift: float, fps: float) -> int:
@@ -120,7 +128,8 @@ def _sideways(x: np.ndarray, y: np.ndarray, top: int, impact: int, lift: float, 
     return best if side * (x[best] - x[top]) >= 0.004 else top
 
 
-def find_occlusion_end(path: list[Sample], impact: int, split: int, fps: float) -> int | None:
+def find_occlusion_end(path: list[Sample], impact: int, split: int, fps: float,
+                       lowest: float = -np.inf) -> int | None:
     # Shaft estimates and interpolated points can remain available while the head is hidden.
     direct = {i for i, sample in enumerate(path)
               if sample.point is not None and sample.source in ("head", "manual")}
@@ -130,7 +139,9 @@ def find_occlusion_end(path: list[Sample], impact: int, split: int, fps: float) 
     latest = impact + round(fps * 0.45)
     for left, right in zip(visible, [*visible[1:], len(path)]):
         first_hidden = left + 1
-        if earliest <= first_hidden <= latest and right - first_hidden >= gap_size:
+        # Hidden while still high: the head is passing behind the player on the way down.
+        if (earliest <= first_hidden <= latest and right - first_hidden >= gap_size
+                and path[left].point[1] >= lowest):
             return left
     return None
 
@@ -251,12 +262,22 @@ def bridge_gap(p0, p1, t0, t1, left: int, right: int, width: int, height: int,
     # curve backwards (below and past the ball): keep only the part of each tangent along the gap.
     chord = (p1 - p0) / max(np.linalg.norm(p1 - p0), 1e-6)
     tangents = [v - min(0.0, float(v @ chord)) * chord for v in tangents]
-    if arrival is not None and t1 is not None and float(np.asarray(t1) @ chord) < 0:
-        # The far side is at the ball and the next frame already shows the head going back
-        # up, so its direction says nothing about how the head came in. It comes back to
-        # the ball along the line it left it in, lagging at the top and swinging out late
-        # (Golf_FaceOn_RH: frames 103-112).
-        tangents[1] = -arrival * 2.4 * np.linalg.norm(mean_velocity)
+    if arrival is not None and t1 is not None:
+        t1, mean_speed = np.asarray(t1, dtype=float), np.linalg.norm(mean_velocity)
+        speed = float(np.linalg.norm(t1))
+        if float(t1 @ chord) < 0:
+            # The far side is at the ball and the next frame already shows the head going back
+            # up, so its direction says nothing about how the head came in. It comes back to
+            # the ball along the line it left it in, lagging at the top and swinging out late
+            # (Golf_FaceOn_RH: frames 103-112).
+            tangents[1] = -arrival * 2.4 * mean_speed
+        elif speed < 0.5 * mean_speed and float(t1 @ -arrival) > 0.8 * speed:
+            # Coming in along that line, but far slower than on average over the gap, which a
+            # head at the ball never is: the direction is right, the speed is not. The line
+            # then ran up to 430 px ahead of the head halfway down
+            # (Golf_FaceOn_RH_1797507544125: frames 186-192).
+            direction = t1 / speed + chord
+            tangents[1] = direction / np.linalg.norm(direction) * 2.4 * mean_speed
     if along_start:
         # Right after impact the head leaves the ball upwards, not in the direction it came
         # in, so the speed at impact says nothing about the sideways direction.
@@ -342,6 +363,9 @@ def _absorb_short_runs(path: list[Sample], runs: list[list[int]], minimum: int =
     return result
 
 
+RELAX = 40  # How much weaker the smoothing gets where the head moves a full diagonal per second.
+
+
 def fit_points(path, known, frames, observed, fps, diagonal):
     first, count = int(frames[0]), len(frames)
     local_known = np.asarray(known) - first
@@ -378,7 +402,19 @@ def fit_points(path, known, frames, observed, fps, diagonal):
     difference = diags([-1., 3., -3., 1.], [0, 1, 2, 3],
                        shape=(count - 3, count), format="csc")
     strength = 110 * np.clip(fps / 30, 0.65, 6) ** 6
-    stiffness = strength * (difference.T @ difference)
+    # On the way down the head speeds up several times over within a few frames. Smoothing that
+    # away put the line up to 140 px from the head there, so it is relaxed where the head
+    # itself was seen moving that fast (not from shaft tips, whose jumps need smoothing).
+    fast = np.zeros(count)
+    for (a, b), step, start, finish in zip(zip(known, known[1:]), np.diff(local_known),
+                                           observed, observed[1:]):
+        if step <= 2 and path[a].source == path[b].source == "head":
+            speed = np.linalg.norm(finish - start) / step * fps / diagonal
+            fast[a - first:b - first + 1] = np.maximum(
+                fast[a - first:b - first + 1], np.clip((speed - 0.6) / 0.4, 0, 1))
+    window = np.maximum.reduce([fast[k:count - 3 + k] for k in range(4)])
+    relaxed = diags(1 / (1 + RELAX * window), format="csc")
+    stiffness = strength * (difference.T @ relaxed @ difference)
     fixed_term = stiffness[free, :][:, fixed] @ points[fixed]
     free_stiffness = stiffness[free, :][:, free]
 

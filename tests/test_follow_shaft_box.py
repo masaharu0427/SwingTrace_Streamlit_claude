@@ -38,7 +38,8 @@ def drawn():
 
 def test_downswing_does_not_run_ahead_of_the_head():
     path, line = drawn()
-    assert all(path[i - FIRST].source == "shaft" for i in range(231, 241))
+    # 233-238 are cut off by the left edge and are joined from both sides.
+    assert all(path[i - FIRST].source == "shaft" for i in (231, 232, 239, 240))
     # Before: 300-340 px ahead of the head in these frames.
     for frame, head in {239: (22, 591), 241: (82, 700), 242: (124, 764), 243: (182, 854), 244: (236, 940)}.items():
         assert np.linalg.norm(np.subtract(line[frame - FIRST].point, head)) < 90, frame
@@ -54,11 +55,11 @@ def test_mid_backswing_reaches_the_head_not_the_hosel():
 def follow(boxes):
     found = [Detection(None, 0.0, None, (), (box,)) for box in boxes]
     path = [Sample(boxes[0][:2], "head")] + [Sample(None, "missing", True) for _ in boxes[1:]]
-    _follow_shaft_boxes(path, found, WIDTH, HEIGHT, float(np.hypot(WIDTH, HEIGHT)))
+    _follow_shaft_boxes(path, found, FPS, WIDTH, HEIGHT, float(np.hypot(WIDTH, HEIGHT)))
     return [sample.source for sample in path[1:]]
 
 
 def test_stops_where_the_head_leaves_the_picture_or_a_wire_joins():
-    assert follow([(20, 400, 300, 700), (0, 410, 250, 680)]) == ["missing"]
+    assert follow([(20, 400, 300, 700), (0, 410, 250, 680), (15, 420, 260, 690)]) == ["missing", "shaft"]
     assert follow([(40, 400, 300, 700), (0, 380, 600, 900)]) == ["missing"]
     assert follow([(40, 400, 300, 700), (30, 410, 295, 715)]) == ["shaft"]
