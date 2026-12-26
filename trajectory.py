@@ -450,6 +450,53 @@ def fit_points(path, known, frames, observed, fps, diagonal):
     return points
 
 
+def hidden_range(path: list[Sample], downswing_end: int, fps: float) -> tuple[int, int] | None:
+    """First and last frame after impact in which the player hides the club.
+
+    Neither the head nor the shaft was detected there; the line is an estimate from both sides.
+    """
+    index = downswing_end + 1
+    while index < len(path) and index <= downswing_end + round(0.6 * fps):
+        if path[index].source != "missing":
+            index += 1
+            continue
+        last = index
+        while last + 1 < len(path) and path[last + 1].source == "missing":
+            last += 1
+        if last + 1 < len(path) and last - index + 1 >= 3:
+            return index, last
+        index = last + 1
+    return None
+
+
+def dashed(curves: dict[int, np.ndarray], first: int, last: int, dash: float,
+           gap: float) -> dict[int, list[np.ndarray]]:
+    """Cut the curves of these frames into even dashes, whatever the speed of the head.
+
+    Keyed by frame like the curves; a dash across two frames is drawn in two parts.
+    """
+    result, position = {}, 0.0
+    for frame in range(first, last + 1):
+        vertices = curves.get(frame)
+        if vertices is None:
+            continue
+        points = vertices.astype(float) / 16
+        along = np.r_[0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
+        length = along[-1]
+        pieces = []
+        start = -(position % (dash + gap))
+        while start < length:
+            begin, finish = max(0.0, start), min(length, start + dash)
+            if finish > begin:
+                at = np.r_[begin, along[(along > begin) & (along < finish)], finish]
+                piece = np.column_stack([np.interp(at, along, points[:, axis]) for axis in (0, 1)])
+                pieces.append(np.rint(piece * 16).astype(np.int32))
+            start += dash + gap
+        result[frame] = pieces
+        position += length
+    return result
+
+
 def curve_segments(path: list[Sample], end: int, width: int, height: int) -> dict[int, np.ndarray]:
     """Build short subpixel curves for the preview and MP4 to share."""
     active = np.array([i for i, sample in enumerate(path[:end + 1]) if sample.point is not None])
