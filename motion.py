@@ -19,6 +19,7 @@ from trajectory import estimate_timing
 CONFIDENCE = STRONG_HEAD + 0.02  # Used as a head position, but marked for review.
 THRESHOLD = 22
 MAX_CLUTTER = 0.07
+REPEATED = 0.004  # Of the diagonal: less movement than this is the same picture shown again.
 
 
 def fill_blurred_heads(video: Path, info, detections: list[Detection]) -> list[Detection]:
@@ -38,6 +39,7 @@ def fill_blurred_heads(video: Path, info, detections: list[Detection]) -> list[D
     result = list(detections)
     for left, right in gaps:
         for index, point in _track(path, streaks, tips, left, right, info).items():
+            path[index] = Sample(point, "head", True)  # Gives the next gap its speed.
             result[index] = replace(detections[index], head=point, confidence=CONFIDENCE,
                                     heads=detections[index].heads + ((point, CONFIDENCE),))
     return result
@@ -50,7 +52,7 @@ def find_gaps(path: list[Sample], top: int, end: int, fps: float) -> list[tuple[
     a sleeve bent an otherwise straight line (IMG_3661: 110).
     """
     heads = [i for i, sample in enumerate(path[:end + 1]) if sample.source == "head"]
-    return [(a, b) for a, b in zip(heads, heads[1:]) if a >= top and 3 <= b - a <= round(fps * 1.0)]
+    return [(a, b) for a, b in zip(heads, heads[1:]) if a >= top and 3 <= b - a <= round(fps * 1.6)]
 
 
 def _streaks(video: Path, info, gaps, offset: int) -> dict[int, list[tuple[np.ndarray, np.ndarray, float]]]:
@@ -130,11 +132,17 @@ def _track(path, streaks, tips, left: int, right: int, info) -> dict[int, tuple[
     for start, stop, step in ((left, right, 1), (right, left, -1)):
         found = {}
         last = np.asarray(path[start].point, dtype=float)
-        earlier = path[start - step] if 0 <= start - step < len(path) else None
-        known = earlier is not None and earlier.source == "head"
+        # A video converted from 24 to 30 fps shows every fourth frame twice, so the speed is
+        # taken from the nearest frame where the head was at another place (MIYU_AID: 206-207).
+        earlier = next((path[i] for i in range(start - step, start - 4 * step, -step)
+                        if 0 <= i < len(path) and path[i].source == "head"
+                        and distance(path[i].point, path[start].point) > REPEATED * diagonal), None)
+        known = earlier is not None and (path[start - step] is earlier
+                                         or path[start - step].source == "head")
         # Without a second detection the speed is unknown, and it is high near impact.
         velocity = last - earlier.point if known else np.zeros(2)
-        reach = (0.04 if known else 0.06) * diagonal
+        reach = (0.04 if known else 0.075) * diagonal
+        repeated = False
         for index in range(start + step, stop, step):
             expected = last + velocity
             candidates = [(np.linalg.norm(center - expected), end, center)
@@ -149,9 +157,12 @@ def _track(path, streaks, tips, left: int, right: int, info) -> dict[int, tuple[
                 break  # Lost, or something else than the club whose shaft was detected here.
             reach = 0.04 * diagonal
             step_length, previous = np.linalg.norm(center - last), np.linalg.norm(velocity)
-            if previous > 0.04 * diagonal and step_length < 0.3 * previous:
+            same = step_length <= REPEATED * diagonal and not repeated
+            if previous > 0.04 * diagonal and step_length < 0.3 * previous and not same:
                 break  # The head does not stop from one frame to the next: this is the player.
-            velocity, last = center - last, center
+            if not same:
+                velocity = center - last
+            repeated, last = same, center
             # Cut off by the image edge: the head itself is outside.
             inside = min(*end, info.width - 1 - end[0], info.height - 1 - end[1]) >= 0.003 * diagonal
             # A nearly still head overlaps itself in the compared frames, and what is left lies

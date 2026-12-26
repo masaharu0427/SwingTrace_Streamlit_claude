@@ -196,6 +196,7 @@ def estimate_path(
         return round(a[0] + (b[0] - a[0]) * ratio), round(a[1] + (b[1] - a[1]) * ratio)
 
     diagonal = float(np.hypot(width, height))
+    detections = _drop_background_shafts(detections, diagonal)
     detections = _drop_merged_shafts(_fix_swapped_tips(detections, diagonal), diagonal)
     detections = _keep_head_at_shaft(detections, fps, diagonal)
     path = [Sample(clip(d.head), "head", d.confidence < 0.5)
@@ -510,6 +511,18 @@ def _fix_swapped_tips(detections: list[Detection], diagonal: float) -> list[Dete
         if found is not None:
             track = {index: found[1]}
     settle(track)
+
+    # A single frame between others without a tip: the end beside the next head counts.
+    for index, detection in enumerate(result):
+        found = tip_end(index)
+        if found is None or detection.head is not None or result[index].shaft_tip != detections[index].shaft_tip:
+            continue
+        opposite = _box_corner(found[1], (1 - found[0][0], 1 - found[0][1]))
+        heads = [detections[j].head for j in (index - 1, index + 1)
+                 if 0 <= j < len(detections) and detections[j].confidence >= STRONG_HEAD]
+        if heads and all(distance(head, opposite) <= 0.06 * diagonal
+                         and distance(head, detection.shaft_tip) >= 0.12 * diagonal for head in heads):
+            result[index] = replace(detection, shaft_tip=opposite)
     return result
 
 
@@ -571,4 +584,46 @@ def _keep_head_at_shaft(detections: list[Detection], fps: float, diagonal: float
                 head = point
         if distance(head, tip) <= near:
             offset, seen = (head[0] - tip[0], head[1] - tip[1]), index
+    return result
+
+
+def _drop_background_shafts(detections: list[Detection], diagonal: float) -> list[Detection]:
+    """Drop shaft boxes that stay where they are while the head is somewhere else.
+
+    The pipes of a training aid and the wires of the net look like shafts in every frame
+    (MIYU_AID: the line jumped to a pipe at 208-212 and 251-277). A club box always has the
+    head at one of its ends, so a place that had a box in several frames whose head was
+    clearly seen elsewhere is not the club, in any frame.
+    """
+    near, same = 0.06 * diagonal, 0.015 * diagonal
+    evidence: list[list] = []  # [box, number of frames]
+    for detection in detections:
+        if detection.head is None or detection.confidence < 0.5:
+            continue
+        for box in detection.shafts:
+            if min(distance(detection.head, _box_corner(box, (h, v)))
+                   for h in (0, 1) for v in (0, 1)) <= near:
+                continue
+            for entry in evidence:
+                if distance(entry[0][:2], box[:2]) <= same and distance(entry[0][2:], box[2:]) <= same:
+                    entry[1] += 1
+                    break
+            else:
+                evidence.append([box, 1])
+    background = [box for box, count in evidence if count >= 5]
+    if not background:
+        return detections
+
+    def is_background(box: Box) -> bool:
+        return any(distance(other[:2], box[:2]) <= 1.5 * same and distance(other[2:], box[2:]) <= 1.5 * same
+                   for other in background)
+
+    result = []
+    for detection in detections:
+        kept = tuple(box for box in detection.shafts if not is_background(box))
+        tip = detection.shaft_tip
+        if tip is not None and len(kept) < len(detection.shafts) and not any(
+                _box_corner(box, (h, v)) == tip for box in kept for h in (0, 1) for v in (0, 1)):
+            tip = None
+        result.append(replace(detection, shaft_tip=tip, shafts=kept))
     return result
