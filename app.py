@@ -26,7 +26,7 @@ from nicegui import Client, app, background_tasks, run, ui  # noqa: E402
 
 from motion import fill_blurred_heads  # noqa: E402
 from tracking import Detection, Detector, estimate_path  # noqa: E402
-from trajectory import estimate_timing, hidden_range, render_trajectory  # noqa: E402
+from trajectory import estimate_timing, hidden_range, lowest_frame, render_trajectory  # noqa: E402
 from video_io import (  # noqa: E402
     DEFAULT_TRAIL_STYLE, MAX_FRAMES, MAX_SECONDS, SHAFT_EXTENSION, ShaftPlane, TrailStyle,
     VideoInfo, analyze, export_video, normalize, open_video, prepare_original, preview_jpeg, run_ffmpeg,
@@ -49,7 +49,7 @@ JOB_ID = re.compile(r"[0-9a-f]{32}")
 TRANSFER_ID = re.compile(r"[A-Za-z0-9-]{8,80}")
 MEDIA_URL = "/swingtrace-media"
 # Editing state that is written to disk so a reload of the page can restore it.
-SAVED_FIELDS = ("split", "end", "follow_end", "drawing_scope", "trail_style", "shaft_start",
+SAVED_FIELDS = ("split", "impact", "end", "follow_end", "drawing_scope", "trail_style", "shaft_start",
                 "shaft_points", "style_changed", "shaft_changed", "tracking_seconds",
                 "upload_kind", "export_original", "auto_export_pending")
 
@@ -287,7 +287,9 @@ def restore_job(job_id: str):
         if value is not None:
             job[name] = value
     if "trail_style" in job:
-        job["trail_style"] = (*job["trail_style"], True)[:4]  # Saved before dashes: three values.
+        # Saved before dashes (three values) or before the follow-through color (four).
+        saved = tuple(job["trail_style"])
+        job["trail_style"] = saved + (DEFAULT_TRAIL_STYLE.dashed, DEFAULT_TRAIL_STYLE.follow)[len(saved) - 3:]
     if "shaft_points" in job:
         job["shaft_points"] = tuple(tuple(p) for p in job["shaft_points"])
     frame = state.get("frame", 1)
@@ -482,7 +484,7 @@ def start_job(upload: Upload, image_size: int, progress: Progress, job_id: str |
     return {
         "id": job_id, "dir": root, "source": source, "info": info,
         "detections": detections, "image_size": image_size,
-        "split": None, "end": None, "export": None, "frame": 1, "shaft_enabled": False,
+        "split": None, "impact": None, "end": None, "export": None, "frame": 1, "shaft_enabled": False,
         "filename": f"{Path(upload.name).stem}_swingtrace.mp4", "upload_kind": upload.kind,
         "tracking_seconds": round(time.monotonic() - started, 1),
     }
@@ -490,7 +492,7 @@ def start_job(upload: Upload, image_size: int, progress: Progress, job_id: str |
 
 def derive(job: dict, scope: str) -> SimpleNamespace:
     """Trajectory values that only change when the editing state changes (not on seeking)."""
-    key = (scope, job.get("end"), job.get("follow_end"), job.get("split"),
+    key = (scope, job.get("end"), job.get("follow_end"), job.get("split"), job.get("impact"),
            tuple(sorted(job.get("corrections", {}).items())))
     cached = job.get("_derived")
     if cached is not None and cached[0] == key:
@@ -513,9 +515,13 @@ def derive(job: dict, scope: str) -> SimpleNamespace:
     split = job.get("split")
     split = suggestion.split if split is None else split
     split = split if split is not None and split <= end else None
+    impact = job.get("impact")
+    impact = lowest_frame(render_path, suggestion.impact, split, info.fps) if impact is None else impact
+    impact = impact if split is not None and impact is not None and split < impact <= end else None
     result = SimpleNamespace(
         path=path, suggestion=suggestion, include_follow=include_follow, end_key=end_key,
         last_seen=last_seen, manual_end=manual_end, end=end, render_path=render_path, split=split,
+        impact=impact,
         hidden=(hidden_range(path, suggestion.end, info.fps)
                 if include_follow and suggestion.occlusion_found else None),
         has_tracking=any(sample.point is not None for sample in path),
@@ -1147,6 +1153,7 @@ class SwingTracePage:
         self.after = DEFAULT_TRAIL_STYLE.after
         self.thickness = DEFAULT_TRAIL_STYLE.thickness
         self.dashed = DEFAULT_TRAIL_STYLE.dashed
+        self.follow = DEFAULT_TRAIL_STYLE.follow
         self.auto_export = True
         self.show_trail = True
         self.busy: str | None = None  # "tracking" or "export"
@@ -1159,11 +1166,11 @@ class SwingTracePage:
     # ---------- helpers ----------
     @property
     def style(self) -> TrailStyle:
-        return TrailStyle(self.before, self.after, int(self.thickness), self.dashed)
+        return TrailStyle(self.before, self.after, int(self.thickness), self.dashed, self.follow)
 
     @property
     def style_key(self):
-        return (self.before, self.after, int(self.thickness), self.dashed)
+        return (self.before, self.after, int(self.thickness), self.dashed, self.follow)
 
     def alive(self) -> bool:
         return self.client.id in Client.instances
@@ -1254,11 +1261,12 @@ class SwingTracePage:
             self.dashed_box = ui.checkbox("フォローで体に隠れた部分を点線にする", value=self.dashed,
                                           on_change=self.on_style)
             with ui.expansion("軌道線の色と太さ"):
-                with ui.row().classes("w-full no-wrap"):
-                    self.before_input = ui.color_input("切り替え前の色", value=self.before,
-                                                       on_change=self.on_style).classes("w-1/2")
-                    self.after_input = ui.color_input("切り替え後の色", value=self.after,
-                                                      on_change=self.on_style).classes("w-1/2")
+                self.before_input = ui.color_input("バックスイングの色", value=self.before,
+                                                   on_change=self.on_style).classes("w-full")
+                self.after_input = ui.color_input("ダウンスイングの色", value=self.after,
+                                                  on_change=self.on_style).classes("w-full")
+                self.follow_input = ui.color_input("フォローの色", value=self.follow,
+                                                   on_change=self.on_style).classes("w-full")
                 ui.label("線の太さ（短辺1080px換算）").classes("text-sm")
                 self.thickness_slider = ui.slider(min=1, max=16, step=1, value=self.thickness) \
                     .props("label-always")
@@ -1384,12 +1392,15 @@ class SwingTracePage:
 
         subheader("軌道の色と描画範囲")
         if d.split is None:
-            caption("切り替え点を指定すると、そこから後半の色に変わります。")
+            caption("切り返しのコマを指定すると、そこからダウンスイングの色に変わります。")
         else:
             top = d.suggestion.top
-            caption(f"色の切り替え　{d.split + 1:,}コマ目（{d.split / info.fps:.2f}秒）"
+            caption(f"切り返し　{d.split + 1:,}コマ目（{d.split / info.fps:.2f}秒）"
                     f"{' ・ 自動候補' if job.get('split') is None else ' ・ 手動指定'}"
                     f"{f'（最高点 {top + 1:,}コマ目）' if top is not None else ''}")
+            if d.impact is not None:
+                caption(f"インパクト　{d.impact + 1:,}コマ目（{d.impact / info.fps:.2f}秒）"
+                        f"{' ・ 自動候補' if job.get('impact') is None else ' ・ 手動指定'}")
         if d.include_follow and d.suggestion.occlusion_found and d.last_seen <= d.suggestion.end:
             caption("ヘッドが再び見えるコマを検出できた場合に、フォローまで描画します。")
         if d.end >= 0:
@@ -1398,8 +1409,10 @@ class SwingTracePage:
             )
             caption(f"描画終了　{d.end + 1:,}コマ目（{d.end / info.fps:.2f}秒）{end_label}")
         ui.button("軌道データをダウンロード（確認用）", on_click=self.download_track).classes("w-full")
-        ui.button("このコマで色を切り替える", on_click=self.set_split).classes("w-full") \
+        ui.button("このコマからダウンスイングの色にする", on_click=self.set_split).classes("w-full") \
             .set_enabled(index < d.end)
+        ui.button("このコマからフォローの色にする", on_click=self.set_impact).classes("w-full") \
+            .set_enabled(d.split is not None and d.split < index < d.end)
 
     @ui.refreshable_method
     def export_area(self) -> None:
@@ -1484,7 +1497,8 @@ class SwingTracePage:
             edit_shaft = index == shaft_start
         # Keep the line visible when the review image is reduced to phone width.
         style = self.style
-        preview_style = TrailStyle(style.before, style.after, style.thickness + 4, style.dashed)
+        preview_style = TrailStyle(style.before, style.after, style.thickness + 4, style.dashed,
+                                   style.follow)
         args = {
             "frame": index + 1, "total_frames": info.frames, "ack": job.get("review_ack"),
             "shaft_points": shaft_plane.points if edit_shaft else None,
@@ -1495,7 +1509,7 @@ class SwingTracePage:
                 preview_jpeg, job["source"], preview_path, index, self.show_trail,
                 split=d.split, end=preview_end, review_sample=self.review_sample(d, index),
                 style=preview_style, shaft_plane=None if edit_shaft else shaft_plane,
-                hidden=d.hidden,
+                hidden=d.hidden, impact=d.impact,
             )
         except RuntimeError as error:
             self.notify(str(error), type="negative")
@@ -1580,6 +1594,7 @@ class SwingTracePage:
     async def on_style(self, _=None) -> None:
         self.before = self.before_input.value or self.before
         self.after = self.after_input.value or self.after
+        self.follow = self.follow_input.value or self.follow
         self.thickness = int(self.thickness_slider.value)
         self.dashed = bool(self.dashed_box.value)
         job = self.job
@@ -1668,7 +1683,8 @@ class SwingTracePage:
         d = derive(job, self.scope)
         t = d.suggestion
         lines = [f"SwingTrace Web fps={info.fps:.3f} size={info.width}x{info.height} top={t.top} "
-                 f"split={t.split} drawnSplit={d.split} override={job.get('split')} end={d.end}",
+                 f"split={t.split} drawnSplit={d.split} override={job.get('split')} end={d.end} "
+                 f"impact={d.impact}",
                  "frame,kind,review,x,y"]
         for i, sample in enumerate(d.path):
             point = sample.point
@@ -1681,6 +1697,14 @@ class SwingTracePage:
         if job is None:
             return
         job["split"] = job["frame"] - 1
+        invalidate_export(job)
+        await self.after_change()
+
+    async def set_impact(self) -> None:
+        job = self.job
+        if job is None:
+            return
+        job["impact"] = job["frame"] - 1
         invalidate_export(job)
         await self.after_change()
 
@@ -1786,9 +1810,10 @@ class SwingTracePage:
             self.scope = job["drawing_scope"]
             self.scope_radio.set_value(self.scope)
         if "trail_style" in job:
-            self.before, self.after, self.thickness, self.dashed = job["trail_style"]
+            self.before, self.after, self.thickness, self.dashed, self.follow = job["trail_style"]
             self.before_input.set_value(self.before)
             self.after_input.set_value(self.after)
+            self.follow_input.set_value(self.follow)
             self.thickness_slider.set_value(self.thickness)
             self.dashed_box.set_value(self.dashed)
 
@@ -1865,7 +1890,7 @@ class SwingTracePage:
                 progress.value = 0.0
             await run.io_bound(export_video, source, info, path, target, step,
                                split=d.split, end=d.end, style=self.style, shaft_plane=shaft_plane,
-                               hidden=d.hidden)
+                               hidden=d.hidden, impact=d.impact)
             job["export_size"] = (info.width, info.height)
             job["export"] = target
             print(f"[SwingTrace] MP4作成 {info.width}x{info.height} {time.monotonic() - started:.1f}s", flush=True)

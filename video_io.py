@@ -26,12 +26,12 @@ class TrailStyle:
     after: str = "#FF3024"
     thickness: int = 4
     dashed: bool = True  # Dashes where the player hides the club after impact.
+    follow: str = "#FFE31A"
 
-    def colors_bgr(self) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
-        before, after = self.before, self.after
-        return tuple(int(before[i:i + 2], 16) for i in (5, 3, 1)), tuple(
-            int(after[i:i + 2], 16) for i in (5, 3, 1)
-        )
+    def colors_bgr(self) -> tuple[tuple[int, ...], ...]:
+        """Backswing, downswing and follow-through."""
+        return tuple(tuple(int(color[i:i + 2], 16) for i in (5, 3, 1))
+                     for color in (self.before, self.after, self.follow))
 
 
 DEFAULT_TRAIL_STYLE = TrailStyle()
@@ -201,14 +201,16 @@ def read_frame(path: Path, index: int) -> np.ndarray:
 
 class Trail:
     def __init__(self, path: list[Sample], width: int, height: int, split: int | None, end: int,
-                 style: TrailStyle = DEFAULT_TRAIL_STYLE, hidden: tuple[int, int] | None = None):
+                 style: TrailStyle = DEFAULT_TRAIL_STYLE, hidden: tuple[int, int] | None = None,
+                 impact: int | None = None):
         self.split = split
+        self.impact = impact
         self.end = end
         self.thickness = max(1, round(style.thickness * min(height, width) / 1080))
         self.marker_radius = max(2, round(min(height, width) / 270)) + 4
         self.colors = style.colors_bgr()
         self.masks = tuple(np.zeros((height, width), dtype=np.uint8) for _ in self.colors)
-        # A dark edge under both colors, as in SwingTrace Android, so the line stays clear over
+        # A dark edge under all colors, as in SwingTrace Android, so the line stays clear over
         # bright clothes and dark nets alike.
         self.outline = np.zeros((height, width), dtype=np.uint8)
         self.curves = {i: [line] for i, line in curve_segments(path, end, width, height).items()}
@@ -218,7 +220,9 @@ class Trail:
                                       hidden[0], hidden[1] + 1, DASH * self.thickness, GAP * self.thickness))
 
     def phase(self, index: int) -> int:
-        return int(self.split is not None and index > self.split)
+        if self.split is None or index <= self.split:
+            return 0
+        return 2 if self.impact is not None and index > self.impact else 1
 
     def extend(self, index: int) -> None:
         lines = self.curves.get(index)
@@ -253,12 +257,12 @@ class Trail:
 def preview_jpeg(source: Path, path: list[Sample], index: int, show_trail: bool,
                  *, split: int | None, end: int, review_sample: Sample,
                  style: TrailStyle = DEFAULT_TRAIL_STYLE, shaft_plane: ShaftPlane | None = None,
-                 hidden: tuple[int, int] | None = None) -> bytes:
+                 hidden: tuple[int, int] | None = None, impact: int | None = None) -> bytes:
     frame = read_frame(source, index)
     if shaft_plane is not None:
         shaft_plane.draw(frame, index)
     height, width = frame.shape[:2]
-    trail = Trail(path, width, height, split, end, style, hidden)
+    trail = Trail(path, width, height, split, end, style, hidden, impact)
     if show_trail:
         for i in range(1, min(index, end) + 1):
             trail.extend(i)
@@ -275,10 +279,11 @@ def preview_jpeg(source: Path, path: list[Sample], index: int, show_trail: bool,
 
 def export_video(source: Path, info: VideoInfo, path: list[Sample], target: Path, progress,
                  *, split: int | None, end: int, style: TrailStyle = DEFAULT_TRAIL_STYLE,
-                 shaft_plane: ShaftPlane | None = None, hidden: tuple[int, int] | None = None) -> None:
+                 shaft_plane: ShaftPlane | None = None, hidden: tuple[int, int] | None = None,
+                 impact: int | None = None) -> None:
     if len(path) != info.frames or not any(sample.point is not None for sample in path[:end + 1]):
         raise RuntimeError("保存できる軌道がありません。")
-    trail = Trail(path, info.width, info.height, split, end, style, hidden)
+    trail = Trail(path, info.width, info.height, split, end, style, hidden, impact)
     temporary = target.with_name("exporting.mp4")
     command = ffmpeg() + [
         "-f", "rawvideo", "-pixel_format", "bgr24", "-video_size", f"{info.width}x{info.height}",
