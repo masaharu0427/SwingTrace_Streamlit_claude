@@ -170,6 +170,10 @@ def _render(path: list[Sample], fps: float, width: int, height: int, end: int,
         right = next((i for i in range(left + 1, end + 1) if path[i].point is not None), None)
     if right is None or right == left + 1 or path[left].point is None:
         return smooth_path(path, fps, width, height, end, address=address)
+    if all(sample.source == "shaft" for sample in path[left + 1:right]):
+        # The club was in view all the time, only its head too blurred: nothing to join. Doing
+        # so made corners right after the ball (miyu.mp4: 208 and 212).
+        return smooth_path(path, fps, width, height, end, address=address)
 
     before = smooth_path(path, fps, width, height, left, address=address)
     after = smooth_path(path, fps, width, height, end, start=right, address=address)
@@ -363,6 +367,7 @@ def _absorb_short_runs(path: list[Sample], runs: list[list[int]], minimum: int =
     return result
 
 
+SHAFT_WEIGHT = 9  # Of evenly and quickly moving shaft tips, compared with 0.25 for others.
 RELAX = 40  # How much weaker the smoothing gets where the head moves a full diagonal per second.
 
 
@@ -419,6 +424,15 @@ def fit_points(path, known, frames, observed, fps, diagonal):
             if speed > 2:
                 fast[a - first:b - first + 1] = 1
                 base_weights[[a - first, b - first]] = np.maximum(base_weights[[a - first, b - first]], 2)
+    # Shaft tips that move evenly over four frames are as good as heads. At a quarter of their
+    # weight the line left them at once and was joined to the far side of the player in a bow
+    # (miyu.mp4: 213-216).
+    for k in range(len(known) - 3):
+        four = known[k:k + 4]
+        if (four[3] - four[0] == 3 and all(path[i].source == "shaft" for i in four)
+                and np.linalg.norm(np.diff(observed[k:k + 4], 3, axis=0)) <= 0.01 * diagonal
+                and speeds[k:k + 3].min() * fps / diagonal >= 0.6):
+            base_weights[np.array(four) - first] = SHAFT_WEIGHT
     weights = base_weights.copy()
     window = np.maximum.reduce([fast[k:count - 3 + k] for k in range(4)])
     relaxed = diags(1 / (1 + RELAX * window), format="csc")

@@ -300,7 +300,7 @@ def _move_tips_to_head(path: list[Sample], detections: list[Detection], from_tip
     that the offset a few frames away no longer holds (2487.mp4: 162-168 were pushed into
     the mat), and there the runs are short anyway.
     """
-    def offset(start: int, step: int) -> np.ndarray | None:
+    def offset(start: int, step: int, other: np.ndarray | None = None) -> np.ndarray | None:
         found = []
         index = start
         while 0 <= index < len(path) and len(found) < 3:
@@ -310,6 +310,8 @@ def _move_tips_to_head(path: list[Sample], detections: list[Detection], from_tip
                 break
             found.append(np.subtract(sample.point, tip))
             index += step
+        if len(found) == 1 and other is not None and np.linalg.norm(found[0] - other) <= 0.02 * diagonal:
+            return found[0]  # A single frame counts only when it bears out the other side.
         if len(found) < 2:
             return None
         if len(found) == 3 and np.linalg.norm(np.subtract(found[2], np.median(found, axis=0))) > 0.01 * diagonal:
@@ -330,6 +332,10 @@ def _move_tips_to_head(path: list[Sample], detections: list[Detection], from_tip
         before, after = offset(first - 1, -1), offset(last + 1, 1)
         if before is None and after is None:
             continue
+        if after is None:
+            after = offset(last + 1, 1, before)
+        elif before is None:
+            before = offset(first - 1, -1, after)
         for index in range(first, last + 1):
             ratio = (index - first + 1) / (last - first + 2)
             shift = (before if after is None else after if before is None
@@ -443,6 +449,9 @@ def _fix_swapped_tips(detections: list[Detection], diagonal: float) -> list[Dete
     of the shaft in turn, and the tip jumped to the grip and back (Golf_FaceOn_RH_1797507544125:
     160-172). The club cannot turn end for end while its box hardly moves, so when the tip is
     at the same end at the start and the finish of such a stretch, that end is used throughout.
+
+    Where the head itself was detected in the stretch, it decides (miyu.mp4: at 128 the tip was
+    at the hands, which bent the line into the body from 117 on).
     """
     result = list(detections)
 
@@ -458,6 +467,22 @@ def _fix_swapped_tips(detections: list[Detection], diagonal: float) -> list[Dete
         tips = {i: found[0] for i in track if (found := tip_end(i)) is not None}
         if len(tips) < 3:
             return
+        votes = []
+        for i, box in track.items():
+            head = detections[i].head
+            if head is not None and detections[i].confidence >= STRONG_HEAD:
+                gap, which = min((distance(head, _box_corner(box, (h, v))), (h, v))
+                                 for h in (0, 1) for v in (0, 1))
+                if gap <= 0.04 * diagonal:
+                    votes.append(which)
+        if len(votes) >= 2:
+            # The far end from the head is the grip, also where the club passes the vertical.
+            for end in ((0, 0), (0, 1), (1, 0), (1, 1)):
+                if votes.count(end) >= 0.8 * len(votes):
+                    for i, which in tips.items():
+                        if which == (1 - end[0], 1 - end[1]):
+                            result[i] = replace(detections[i], shaft_tip=_box_corner(track[i], end))
+                    return
         ordered = list(tips.values())
         end = ordered[0]
         other = (1 - end[0], 1 - end[1])

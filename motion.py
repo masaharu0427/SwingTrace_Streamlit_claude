@@ -153,7 +153,11 @@ def _track(path, streaks, tips, left: int, right: int, info) -> dict[int, tuple[
                 break  # The head does not stop from one frame to the next: this is the player.
             velocity, last = center - last, center
             # Cut off by the image edge: the head itself is outside.
-            if min(*end, info.width - 1 - end[0], info.height - 1 - end[1]) >= 0.003 * diagonal:
+            inside = min(*end, info.width - 1 - end[0], info.height - 1 - end[1]) >= 0.003 * diagonal
+            # A nearly still head overlaps itself in the compared frames, and what is left lies
+            # down the shaft (miyu.mp4: 153-182, 50 px off at the top). The shaft tip is better.
+            blurred = tip is None or step_length * info.fps >= 0.6 * diagonal
+            if inside and blurred:
                 found[index] = center
         sides.append(found)
     return _join(path[left].point, path[right].point, left, right, *sides, diagonal)
