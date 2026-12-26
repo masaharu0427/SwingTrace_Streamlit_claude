@@ -17,9 +17,11 @@ from motion import CONFIDENCE, find_gaps
 from tracking import Detection, distance, estimate_path
 from trajectory import estimate_timing
 
-ANGLES = (-45, 135, 45, -135)
 SIDE = 640
-CROP = 0.593  # Of the shorter side of the picture (640 px of 1080).
+# Angle, and the part of the shorter side of the picture that is enlarged. A small head needs the
+# stronger enlargement (Video_2026-11-19: 98-121), a large one more of its surroundings.
+VIEWS = ((-45, 0.35), (135, 0.35), (-45, 0.593), (135, 0.593), (45, 0.35), (-135, 0.35))
+SURE = 0.3  # For a head in the middle of a gap, without a neighbor to compare with.
 MIN_SCORE = 0.12
 MAX_MISSES = 2
 MAX_SPEED = 0.02  # Of the diagonal per frame, on average: faster heads are blurred (motion.py).
@@ -40,9 +42,9 @@ def find_turned_heads(video: Path, info, detections: list[Detection], detector,
     frames = _read(video, {i for left, right in gaps for i in range(left + 1, right)})
     result = list(detections)
     for left, right in gaps:
-        def look(index: int, center, angle: int):
+        def look(index: int, center, view):
             progress()
-            return _look(detector, frames[index], center, angle)
+            return _look(detector, frames[index], center, view)
 
         found = _follow(look, path[left].point, path[right].point, left, right,
                         diagonal, set(frames))
@@ -70,16 +72,17 @@ def _read(video: Path, wanted: set[int]) -> dict[int, np.ndarray]:
     return frames
 
 
-def _look(detector, encoded, center, angle: int) -> list[tuple[tuple[int, int], float]]:
+def _look(detector, encoded, center, view: tuple[int, float]) -> list[tuple[tuple[int, int], float]]:
     frame = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
-    scale = SIDE / (CROP * min(frame.shape[:2]))
+    angle, part = view
+    scale = SIDE / (part * min(frame.shape[:2]))
     turn = cv2.getRotationMatrix2D((float(center[0]), float(center[1])), angle, scale)
     turn[:, 2] += SIDE / 2 - np.asarray(center, dtype=float)
-    view = cv2.warpAffine(frame, turn, (SIDE, SIDE), borderValue=(114, 114, 114))
+    picture = cv2.warpAffine(frame, turn, (SIDE, SIDE), borderValue=(114, 114, 114))
     back = cv2.invertAffineTransform(turn)
     height, width = frame.shape[:2]
     hits = []
-    for (x, y), score in detector.infer([view], SIDE)[0].heads:
+    for (x, y), score in detector.infer([picture], SIDE)[0].heads:
         px, py = back @ (x, y, 1)
         if score >= MIN_SCORE and 0 <= px < width and 0 <= py < height:
             hits.append(((round(px), round(py)), score))
@@ -87,11 +90,12 @@ def _look(detector, encoded, center, angle: int) -> list[tuple[tuple[int, int], 
 
 
 def _follow(look, start, stop, left: int, right: int, diagonal: float, available: set[int]):
-    """Follow the head from both sides of the gap while it is slow enough to be sharp."""
+    """Follow the head from both sides of the gap, and from the middle if a part is left."""
     found: dict[int, tuple[tuple[int, int], float]] = {}
-    for first, last, step in ((left, right, 1), (right, left, -1)):
-        known = [(first, start if step == 1 else stop)]
-        order, misses = list(ANGLES), 0
+    order = list(VIEWS)
+
+    def walk(known, last: int, step: int) -> None:
+        misses, first = 0, known[-1][0]
         for index in range(first + step, last, step):
             if index in found or index not in available or misses >= MAX_MISSES:
                 break
@@ -101,16 +105,35 @@ def _follow(look, start, stop, left: int, right: int, diagonal: float, available
                 before, earlier = known[-2]
                 expected += np.subtract(position, earlier) / abs(seen - before) * abs(index - seen)
             reach = (0.02 + 0.01 * abs(index - seen)) * diagonal
-            # Every angle once; later only the two that are most likely.
-            for angle in list(order[:4 if index == first + step else 2]):
-                hits = [hit for hit in look(index, expected, angle) if distance(hit[0], expected) <= reach]
+            # Every view once; later only the two that are most likely.
+            for view in list(order if index == first + step and len(known) == 1 else order[:2]):
+                hits = [hit for hit in look(index, expected, view) if distance(hit[0], expected) <= reach]
                 if hits:
                     found[index] = max(hits, key=lambda hit: hit[1])
                     known.append((index, found[index][0]))
-                    order.remove(angle)
-                    order.insert(0, angle)  # Most likely the best one for the next frame too.
+                    order.remove(view)
+                    order.insert(0, view)  # Most likely the best one for the next frame too.
                     break
             misses = 0 if index in found else misses + 1
+
+    walk([(left, start)], right, 1)
+    walk([(right, stop)], left, -1)
+    points = {left: start, **{i: hit[0] for i, hit in found.items()}, right: stop}
+    known = sorted(points)
+    a, b = max(zip(known, known[1:]), key=lambda pair: pair[1] - pair[0])
+    if b - a > 6:
+        # The head is missed right beside the gap, but it is often clear where it turns back.
+        middle = np.add(points[a], points[b]) / 2
+        for index in ((a + b) // 2, (3 * a + b) // 4, (a + 3 * b) // 4):
+            if index not in available:
+                continue
+            hits = [hit for view in order[:4] for hit in look(index, middle, view)
+                    if hit[1] >= SURE and distance(hit[0], middle) <= 0.09 * diagonal]
+            if hits:
+                found[index] = max(hits, key=lambda hit: hit[1])
+                walk([(index, found[index][0])], b, 1)
+                walk([(index, found[index][0])], a, -1)
+                break
     return _without_outliers(found, start, stop, left, right, diagonal)
 
 

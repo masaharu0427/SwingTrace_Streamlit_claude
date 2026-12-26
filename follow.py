@@ -21,7 +21,7 @@ from trajectory import estimate_timing, first_out
 SLOWEST, FASTEST = 0.008, 0.07  # Speed of the head after impact, in diagonals per frame at 30 fps.
 SKIPPED = 0.010  # Cost of a frame without a position; costs are in diagonals per frame.
 MAX_GAP = 5  # Frames without a streak while the head is behind the player.
-LEAST = 4
+LEAST = 3
 MOST_CLUTTER = 0.12
 THRESHOLDS = (22, 13)  # The lower one for a streak that is faint in front of the bright range.
 
@@ -43,6 +43,11 @@ def _find(video: Path, info, detections: list[Detection]) -> list[Detection] | N
         return None
     left = next((i for i in range(timing.end, timing.top, -1) if path[i].source == "head"), None)
     right = first_out(path, timing.end, len(path) - 1)
+    # A head found once more just after impact is not yet the other side (Video_2026-11-19: 147).
+    while (left is not None and right is not None and right - left < 5
+           and right <= timing.end + round(0.3 * info.fps)
+           and any(path[i].source == "shaft" for i in range(left + 1, right))):
+        left, right = right, first_out(path, right, len(path) - 1)
     if left is None or right is None or not 5 <= right - left <= round(info.fps):
         return None
     offset = max(1, round(info.fps / 15))
