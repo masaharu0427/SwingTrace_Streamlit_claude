@@ -50,7 +50,7 @@ def test_positions_are_turned_back_and_followed_around_the_top():
     heads = {i: (round(400 + 50 * np.sin(i / 20 * np.pi)), 400 + 6 * i if i <= 10 else 520 - 6 * i)
              for i in range(21)}
     frames = {i: encoded(p) for i, p in heads.items() if 0 < i < 20}
-    found = zoom._follow(lambda i, center, angle: zoom._look(detector, frames[i], center, angle),
+    found = zoom._follow(lambda i, center, view: zoom._look(detector, frames[i], center, view),
                          heads[0], heads[20], 0, 20, 2203.0, set(frames))
     assert set(found) == set(range(1, 20))
     assert max(np.linalg.norm(np.subtract(found[i][0], heads[i])) for i in found) < 4
@@ -61,7 +61,7 @@ def test_it_gives_up_quickly_where_nothing_is_found():
     calls = []
     assert zoom._follow(lambda *a: calls.append(a) or [], (400, 400), (450, 450), 0, 40, 2203.0,
                         set(range(1, 40))) == {}
-    assert len(calls) <= 12
+    assert len(calls) <= 28
 
 
 def test_the_line_goes_around_the_top_on_the_face_and_not_on_the_hosel():
@@ -79,3 +79,29 @@ def test_the_line_goes_around_the_top_on_the_face_and_not_on_the_hosel():
     timing, drawn = line(FACE)
     assert max(off(drawn, FACE).values()) < 10, off(drawn, FACE)
     assert 124 <= timing.split <= 130, timing  # The color changes where the head turns back.
+
+
+def test_the_middle_of_the_gap_is_searched_when_its_sides_are_not_found():
+    # Video_2026-11-19: nothing beside the gap, but the head is clear where it turns back.
+    heads = {i: (round(471 + 92 * np.sin((i - 95) / 34 * np.pi)), round(500 + 141 * np.sin((i - 95) / 34 * np.pi)))
+             for i in range(95, 124)}
+
+    def look(index, center, view):
+        near = np.linalg.norm(np.subtract(heads[index], center)) < 0.17 * 1080
+        return [(heads[index], 0.7)] if 98 <= index <= 119 and near and view == zoom.VIEWS[0] else []
+
+    found = zoom._follow(look, heads[95], heads[123], 95, 123, 2203.0, set(range(96, 123)))
+    assert set(found) >= set(range(99, 119)), sorted(found)
+
+
+def test_no_loop_where_the_club_turns_back():
+    # Video_2026-11-19: heads read by eye. The line used to make a small loop beside the hosel.
+    top = {98: (500, 543), 102: (532, 593), 106: (554, 628), 110: (562, 636), 114: (561, 636),
+           118: (546, 617), 121: (516, 587)}
+    current = [replace(d, head=top[i], confidence=0.5) if i in top else d
+               for i, d in enumerate(detections("top_1119_detections.csv"))]
+    path = estimate_path(current, {}, 30.0, 1080, 1920)
+    timing = estimate_timing(path, 30.0, 1920, 1080)
+    drawn = [s.point for s in render_trajectory(path, 30.0, 1080, 1920, 208, occlusion_end=timing.end)]
+    assert max(off(drawn, top).values()) < 12, off(drawn, top)
+    assert 108 <= timing.split <= 116, timing
