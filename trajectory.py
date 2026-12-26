@@ -56,6 +56,24 @@ def estimate_timing(path: list[Sample], fps: float, height: int, width: int | No
     return fallback
 
 
+SWING_SECONDS = 2.2  # From the highest point of the backswing to impact, in the videos measured.
+
+
+def swing_fps(path_at, fps: float, height: int, width: int) -> float:
+    """Frames per second of the swing itself, which a slow-motion video shows more slowly.
+
+    All time limits here and in the tracking are for a swing at normal speed. In a video slowed
+    down three times the club was hidden behind the player for longer than they allow, and the
+    line bent at every small error (Robert_Rock_Slow_Motion_DTL). ``path_at`` gives the path for
+    a frame rate.
+    """
+    timing = estimate_timing(path_at(fps), fps, height, width)
+    if timing.top is None or timing.impact is None:
+        return fps
+    slower = (timing.impact - timing.top) / (SWING_SECONDS * fps)
+    return fps * min(slower, 8.0) if slower >= 1.8 else fps
+
+
 def lowest_frame(path: list[Sample], impact: int | None, split: int | None, fps: float) -> int | None:
     """Frame where the drawn line reaches the ball: its lowest point around the impact.
 
@@ -480,10 +498,12 @@ def fit_points(path, known, frames, observed, fps, diagonal):
     return points
 
 
-def hidden_range(path: list[Sample], downswing_end: int, fps: float) -> tuple[int, int] | None:
+def hidden_range(path: list[Sample], downswing_end: int, fps: float,
+                 height: int | None = None) -> tuple[int, int] | None:
     """First and last frame after impact in which the player hides the club.
 
     Neither the head nor the shaft was detected there; the line is an estimate from both sides.
+    A club that left the picture at the top is not behind the player.
     """
     unseen = ("missing", "interpolated")
     longest = None  # Before it a few single frames can be missed while the club is in view.
@@ -495,7 +515,9 @@ def hidden_range(path: list[Sample], downswing_end: int, fps: float) -> tuple[in
         last = index
         while last + 1 < len(path) and path[last + 1].source in unseen:
             last += 1
-        if (last + 1 < len(path) and last - index + 1 >= 3
+        outside = height is not None and last + 1 < len(path) and any(
+            path[i].point is not None and path[i].point[1] <= 0.04 * height for i in (index - 1, last + 1))
+        if (last + 1 < len(path) and last - index + 1 >= 3 and not outside
                 and (longest is None or last - index > longest[1] - longest[0])):
             longest = index, last
         index = last + 1

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from base64 import b64encode
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -27,7 +27,7 @@ from nicegui import Client, app, background_tasks, run, ui  # noqa: E402
 from follow import find_follow_heads  # noqa: E402
 from motion import fill_blurred_heads  # noqa: E402
 from tracking import Detection, Detector, estimate_path  # noqa: E402
-from trajectory import estimate_timing, hidden_range, lowest_frame, render_trajectory  # noqa: E402
+from trajectory import estimate_timing, hidden_range, lowest_frame, render_trajectory, swing_fps  # noqa: E402
 from zoom import find_turned_heads  # noqa: E402
 from video_io import (  # noqa: E402
     DEFAULT_TRAIL_STYLE, MAX_FRAMES, MAX_SECONDS, SHAFT_EXTENSION, ShaftPlane, TrailStyle,
@@ -53,7 +53,7 @@ MEDIA_URL = "/swingtrace-media"
 # Editing state that is written to disk so a reload of the page can restore it.
 SAVED_FIELDS = ("split", "impact", "end", "follow_end", "drawing_scope", "trail_style", "shaft_start",
                 "shaft_points", "style_changed", "shaft_changed", "tracking_seconds",
-                "upload_kind", "export_original", "auto_export_pending")
+                "upload_kind", "export_original", "auto_export_pending", "swing_fps")
 
 STATUS = {
     "head": "AI検出",
@@ -467,16 +467,18 @@ def start_job(upload: Upload, image_size: int, progress: Progress, job_id: str |
             progress.check()
 
         detections = analyze(source, info, detector, image_size, step)
+        # From here on the time limits follow the speed of the swing, also in slow motion.
+        swing = replace(info, fps=measure_swing(detections, info))
         progress.text = "トップ付近のヘッドを拡大して探しています…"
         try:
-            detections = find_turned_heads(source, info, detections, detector, progress.check)
+            detections = find_turned_heads(source, swing, detections, detector, progress.check)
         except (cv2.error, ValueError, IndexError) as error:
             print(f"[SwingTrace] トップ付近の再検出を省略しました: {error}", flush=True)
         progress.text = "ぶれたヘッドの位置を映像の動きから探しています…"
         try:
-            detections = fill_blurred_heads(source, info, detections)
+            detections = fill_blurred_heads(source, swing, detections)
             progress.check()
-            detections = find_follow_heads(source, info, detections)
+            detections = find_follow_heads(source, swing, detections)
         except (cv2.error, ValueError, IndexError) as error:
             print(f"[SwingTrace] ぶれたヘッドの補完を省略しました: {error}", flush=True)
         progress.check()
@@ -492,11 +494,16 @@ def start_job(upload: Upload, image_size: int, progress: Progress, job_id: str |
         raise
     return {
         "id": job_id, "dir": root, "source": source, "info": info,
-        "detections": detections, "image_size": image_size,
+        "detections": detections, "image_size": image_size, "swing_fps": swing.fps,
         "split": None, "impact": None, "end": None, "export": None, "frame": 1, "shaft_enabled": False,
         "filename": f"{Path(upload.name).stem}_swingtrace.mp4", "upload_kind": upload.kind,
         "tracking_seconds": round(time.monotonic() - started, 1),
     }
+
+
+def measure_swing(detections, info: VideoInfo) -> float:
+    return swing_fps(lambda fps: estimate_path(detections, {}, fps, info.width, info.height),
+                     info.fps, info.height, info.width)
 
 
 def derive(job: dict, scope: str) -> SimpleNamespace:
@@ -507,8 +514,11 @@ def derive(job: dict, scope: str) -> SimpleNamespace:
     if cached is not None and cached[0] == key:
         return cached[1]
     info = job["info"]
-    path = estimate_path(job["detections"], job.get("corrections", {}), info.fps, info.width, info.height)
-    suggestion = estimate_timing(path, info.fps, info.height, info.width)
+    if job.get("swing_fps") is None:  # Saved before slow motion was measured.
+        job["swing_fps"] = measure_swing(job["detections"], info)
+    fps = job["swing_fps"]
+    path = estimate_path(job["detections"], job.get("corrections", {}), fps, info.width, info.height)
+    suggestion = estimate_timing(path, fps, info.height, info.width)
     include_follow = scope == "follow"
     end_key = "follow_end" if include_follow else "end"
     last_seen = next((i for i in reversed(range(len(path))) if path[i].point is not None), suggestion.end)
@@ -518,20 +528,20 @@ def derive(job: dict, scope: str) -> SimpleNamespace:
     manual_end = job.get(end_key)
     end = default_end if manual_end is None else manual_end
     render_path = render_trajectory(
-        path, info.fps, info.width, info.height, end,
+        path, fps, info.width, info.height, end,
         occlusion_end=suggestion.end if include_follow and suggestion.occlusion_found else None,
     )
     split = job.get("split")
     split = suggestion.split if split is None else split
     split = split if split is not None and split <= end else None
     impact = job.get("impact")
-    impact = lowest_frame(render_path, suggestion.impact, split, info.fps) if impact is None else impact
+    impact = lowest_frame(render_path, suggestion.impact, split, fps) if impact is None else impact
     impact = impact if split is not None and impact is not None and split < impact <= end else None
     result = SimpleNamespace(
         path=path, suggestion=suggestion, include_follow=include_follow, end_key=end_key,
         last_seen=last_seen, manual_end=manual_end, end=end, render_path=render_path, split=split,
         impact=impact,
-        hidden=(hidden_range(path, suggestion.end, info.fps)
+        hidden=(hidden_range(path, suggestion.end, fps, info.height)
                 if include_follow and suggestion.occlusion_found else None),
         has_tracking=any(sample.point is not None for sample in path),
         direct=sum(sample.source == "head" for sample in path),
@@ -1691,7 +1701,8 @@ class SwingTracePage:
         info = job["info"]
         d = derive(job, self.scope)
         t = d.suggestion
-        lines = [f"SwingTrace Web fps={info.fps:.3f} size={info.width}x{info.height} top={t.top} "
+        lines = [f"SwingTrace Web fps={info.fps:.3f} slow={job['swing_fps'] / info.fps:.2f}x "
+                 f"size={info.width}x{info.height} top={t.top} "
                  f"split={t.split} drawnSplit={d.split} override={job.get('split')} end={d.end} "
                  f"impact={d.impact}",
                  "frame,kind,review,x,y"]
