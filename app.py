@@ -27,6 +27,7 @@ from nicegui import Client, app, background_tasks, run, ui  # noqa: E402
 from motion import fill_blurred_heads  # noqa: E402
 from tracking import Detection, Detector, estimate_path  # noqa: E402
 from trajectory import estimate_timing, hidden_range, lowest_frame, render_trajectory  # noqa: E402
+from zoom import find_turned_heads  # noqa: E402
 from video_io import (  # noqa: E402
     DEFAULT_TRAIL_STYLE, MAX_FRAMES, MAX_SECONDS, SHAFT_EXTENSION, ShaftPlane, TrailStyle,
     VideoInfo, analyze, export_video, normalize, open_video, prepare_original, preview_jpeg, run_ffmpeg,
@@ -465,6 +466,11 @@ def start_job(upload: Upload, image_size: int, progress: Progress, job_id: str |
             progress.check()
 
         detections = analyze(source, info, detector, image_size, step)
+        progress.text = "トップ付近のヘッドを拡大して探しています…"
+        try:
+            detections = find_turned_heads(source, info, detections, detector, progress.check)
+        except (cv2.error, ValueError, IndexError) as error:
+            print(f"[SwingTrace] トップ付近の再検出を省略しました: {error}", flush=True)
         progress.text = "ぶれたヘッドの位置を映像の動きから探しています…"
         try:
             detections = fill_blurred_heads(source, info, detections)
