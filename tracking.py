@@ -196,7 +196,8 @@ def estimate_path(
         return round(a[0] + (b[0] - a[0]) * ratio), round(a[1] + (b[1] - a[1]) * ratio)
 
     diagonal = float(np.hypot(width, height))
-    detections = _fix_swapped_tips(detections, diagonal)
+    detections = _drop_merged_shafts(_fix_swapped_tips(detections, diagonal), diagonal)
+    detections = _keep_head_at_shaft(detections, fps, diagonal)
     path = [Sample(clip(d.head), "head", d.confidence < 0.5)
             if d.head is not None and d.confidence >= STRONG_HEAD
             else Sample(None, "missing", True) for d in detections]
@@ -509,4 +510,65 @@ def _fix_swapped_tips(detections: list[Detection], diagonal: float) -> list[Dete
         if found is not None:
             track = {index: found[1]}
     settle(track)
+    return result
+
+
+def _drop_merged_shafts(detections: list[Detection], diagonal: float) -> list[Detection]:
+    """Drop a shaft box that is suddenly much longer than next to it, where the head was seen.
+
+    In front of trees the box of one frame ran on past the head, and the line went there and
+    back (outdoor 720p: 52, twice as long as at 53).
+    """
+    def club(index: int) -> tuple[Point, Box] | None:
+        if not 0 <= index < len(detections) or detections[index].shaft_tip is None:
+            return None
+        tip = detections[index].shaft_tip
+        return next(((tip, box) for box in detections[index].shafts
+                     if any(_box_corner(box, (h, v)) == tip for h in (0, 1) for v in (0, 1))), None)
+
+    result = list(detections)
+    for index, detection in enumerate(detections):
+        current = club(index)
+        if current is None:
+            continue
+        for other in (index - 1, index + 1):
+            beside = club(other)
+            if beside is None or detections[other].head is None:
+                continue
+            if (detections[other].confidence >= STRONG_HEAD
+                    and distance(detections[other].head, beside[0]) <= 0.04 * diagonal
+                    and _box_length(current[1]) > 1.4 * _box_length(beside[1])
+                    and distance(current[0], beside[0]) > 0.05 * diagonal
+                    and (detection.head is None
+                         or distance(detection.head, current[0]) > 0.04 * diagonal)):
+                result[index] = replace(detection, shaft_tip=None, shafts=tuple(
+                    box for box in detection.shafts if box != current[1]))
+    return result
+
+
+def _keep_head_at_shaft(detections: list[Detection], fps: float, diagonal: float) -> list[Detection]:
+    """Of several heads in one frame, take the one where the shaft says it is.
+
+    Flying turf looks like a head and often scores higher (outdoor 720p: 149-151 and 222-235);
+    the line followed it off the club. The head keeps its place relative to the shaft tip from
+    one frame to the next, so that place is compared, not only the distance to the tip.
+    """
+    result = list(detections)
+    offset, seen = None, -len(detections)
+    for index, detection in enumerate(detections):
+        tip, head = detection.shaft_tip, detection.head
+        if tip is None or head is None:
+            continue
+        near = 0.03 * diagonal
+        if offset is not None and index - seen <= max(3, round(fps * 0.2)) and len(detection.heads) > 1:
+            expected = (tip[0] + offset[0], tip[1] + offset[1])
+            point, score = min(detection.heads, key=lambda hit: distance(hit[0], expected))
+            gap = distance(point, expected)
+            if gap <= near and distance(head, expected) > gap + 0.005 * diagonal \
+                    and distance(point, head) > 0.01 * diagonal:
+                # The score was lowered by the turf beside it, not by a doubtful position.
+                result[index] = replace(detection, head=point, confidence=max(score, STRONG_HEAD))
+                head = point
+        if distance(head, tip) <= near:
+            offset, seen = (head[0] - tip[0], head[1] - tip[1]), index
     return result
