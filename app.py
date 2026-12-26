@@ -75,6 +75,39 @@ UPLOADS_ROOT.mkdir(parents=True, exist_ok=True)
 app.add_media_files(MEDIA_URL, JOBS_ROOT)
 
 
+_handle_disconnect = Client.handle_disconnect
+
+
+def _keep_newer_connection(self: Client, socket_id: str) -> None:
+    """NiceGUI 2.24 forgets the browser tab when any connection of a page ends. After a phone
+    has reconnected, the old connection times out only later; from then on the server ignored
+    every button of the page although it was connected again."""
+    tab_id = self.tab_id
+    _handle_disconnect(self, socket_id)
+    if any(count > 0 for count in self._num_connections.values()):
+        self.tab_id = tab_id
+
+
+Client.handle_disconnect = _keep_newer_connection
+_prune_instances = Client.prune_instances
+
+
+def _prune_unless_waiting(**kwargs) -> None:
+    """Every 10 seconds NiceGUI also removed pages that were still within reconnect_timeout,
+    for example while a video was being chosen on the phone."""
+    waiting = {key: client for key, client in Client.instances.items()
+               if client._delete_tasks and not client.has_socket_connection}
+    for key in waiting:
+        del Client.instances[key]
+    try:
+        _prune_instances(**kwargs)
+    finally:
+        Client.instances.update(waiting)
+
+
+Client.prune_instances = staticmethod(_prune_unless_waiting)
+
+
 class Cancelled(Exception):
     """Raised from progress callbacks when the user presses a cancel button."""
 
@@ -573,6 +606,12 @@ html::-webkit-scrollbar-thumb:vertical { background: #48656c; border: 2px solid 
 .st-picker progress { width: 100%; height: 18px; accent-color: #68e5bd; }
 .st-picker small { display: block; margin: 8px 0; color: #bfd2d4; line-height: 1.6; }
 
+/* Shown while the connection is being restored */
+#popup { display: none !important; }
+#st-cover { position: fixed; inset: 0; z-index: 9000; display: flex; align-items: center; justify-content: center;
+            padding: 24px; background: rgba(16, 28, 33, .88); color: #eff7f6; text-align: center; line-height: 1.7; }
+#st-cover button { margin-top: 14px; padding: 10px 18px; border: 1px solid #68e5bd; border-radius: 6px; background: #223a42; color: #eff7f6; }
+
 /* Share */
 .st-share .share { min-height: 44px; width: 100%; padding: 8px 12px; color: #102821; background: #68e5bd; border-color: #68e5bd; border-radius: 8px; }
 .st-share p { margin: 6px 0 0; font-size: 14px; color: #bfd2d4; }
@@ -974,6 +1013,73 @@ SCRIPT = r"""
     try { return localStorage.getItem(STORAGE); } catch { return null; }
   }
   const finish = () => { ended = true; };
+
+  // ---------------- Coming back after a pause ----------------
+  // A phone drops the connection of a page in the background without telling the page, which
+  // then took over a minute to notice: every button was dead until it did. The server may also
+  // have gone to sleep. So the connection is checked on return and at the first touch after a pause.
+  const PAUSE = 25000;  // The server sends a sign of life every 16 seconds (reconnect_timeout in ui.run).
+  let checking = false, lastOk = Date.now(), hiddenAt = 0;
+  const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+  function cover(text) {
+    let el = document.getElementById("st-cover");
+    if (!text) { el?.remove(); return; }
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "st-cover";
+      el.innerHTML = `<div><p role="status"></p><button type="button">読み込み直す</button></div>`;
+      el.querySelector("button").onclick = () => location.reload();
+      document.body.appendChild(el);
+    }
+    el.querySelector("p").textContent = text;
+  }
+  function connectAgain() {
+    return new Promise(resolve => {
+      const socket = window.socket;
+      const done = (ok) => { clearTimeout(timer); clearInterval(poll); resolve(ok); };
+      const timer = setTimeout(() => done(false), 8000);
+      window.did_handshake = false;  // Set by NiceGUI when the server has accepted the page.
+      const poll = setInterval(() => { if (socket.connected && window.did_handshake) done(true); }, 50);
+      socket.disconnect();
+      socket.connect();
+    });
+  }
+  async function check() {
+    if (checking || ended || !window.socket) return;
+    checking = true;
+    const slow = setTimeout(() => cover("接続を確認しています…"), 700);
+    const started = Date.now();
+    try {
+      // Always a new connection: a request could wait on the dead one. If the server no longer
+      // knows this page, NiceGUI reloads it at this point and the job is restored.
+      while (!await connectAgain()) {
+        cover(Date.now() - started < 12000 ? "接続し直しています…" :
+          "サーバーの応答を待っています。休止していた場合は、起動に1〜数分かかります。このままお待ちください。");
+        await sleep(1000);
+      }
+      // Anything sent while the connection was dead is lost, so do not wait for its answer.
+      review.pendingSeek = review.pendingShaft = null;
+      lastOk = Date.now();
+      clearTimeout(slow);
+      cover(null);
+    } finally { clearTimeout(slow); checking = false; }
+  }
+  // Replaces NiceGUI's English "Connection lost" notice.
+  const watch = setInterval(() => {
+    if (!window.socket) return;
+    clearInterval(watch);
+    const alive = () => { lastOk = Date.now(); };
+    window.socket.io.on("ping", alive);
+    window.socket.onAny(alive);
+    window.socket.on("disconnect", () => { if (document.visibilityState === "visible") check(); });
+  }, 200);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") hiddenAt = Date.now();
+    else if (Date.now() - hiddenAt > 3000 || Date.now() - lastOk > PAUSE) check();
+  });
+  addEventListener("pageshow", (event) => { if (event.persisted) check(); });
+  addEventListener("online", check);
+  addEventListener("pointerdown", () => { if (Date.now() - lastOk > PAUSE) check(); }, true);
   const restart = () => location.replace(location.pathname);
 
   window.SwingTrace = {render: renderReview, mountPicker, mountShare, remember, start, finish, restart};
@@ -1818,7 +1924,8 @@ class SwingTracePage:
         await self.after_change()
 
 
-@ui.page("/")
+# The page is kept for five minutes, so that a phone coming back goes on where it was.
+@ui.page("/", reconnect_timeout=300)
 async def index(client: Client, job: str | None = None) -> None:
     ui.dark_mode(True)
     ui.colors(primary="#68E5BD", dark="#172a30", dark_page="#101c21")
@@ -1829,4 +1936,4 @@ async def index(client: Client, job: str | None = None) -> None:
 
 if __name__ in {"__main__", "__mp_main__"}:
     ui.run(host="0.0.0.0", port=7860, title="SwingTrace クラブヘッド追跡", favicon="⛳",
-           dark=True, reload=False, show=False, reconnect_timeout=60)
+           dark=True, reload=False, show=False, reconnect_timeout=20)
