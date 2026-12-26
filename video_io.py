@@ -39,7 +39,7 @@ DEFAULT_TRAIL_STYLE = TrailStyle()
 OUTLINE_OPACITY = 0xB0
 SHAFT_EXTENSION = 2.2
 # Length of a dash and of the space after it, in line widths (the round ends take one of them).
-DASH, GAP = 5.0, 3.6
+DASH, GAP = 2.8, 2.4
 
 
 @dataclass(frozen=True)
