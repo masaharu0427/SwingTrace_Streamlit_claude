@@ -61,14 +61,15 @@ def find_gaps(path: list[Sample], top: int, end: int, fps: float) -> list[tuple[
     return [(a, b) for a, b in zip(heads, heads[1:]) if a >= top and 3 <= b - a <= round(fps * 1.6)]
 
 
-def _streaks(video: Path, info, gaps, offset: int) -> dict[int, list[tuple[np.ndarray, np.ndarray, float]]]:
-    """Per frame: the club end, the head center and the clutter of every moving streak."""
-    wanted = {i for left, right in gaps for i in range(left + 1, right)}
-    needed = {j for i in wanted for j in (i - offset, i, i + offset)}
-    scale = min(info.width, info.height) / 1080
+def _track_kernel(scale: float):
     size = max(3, round(7 * scale)) | 1
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
-    frames, found = {}, {}
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+
+
+def _read_around(video: Path, wanted: set[int], offset: int):
+    """Every wanted frame with the ones before and after it."""
+    needed = {j for i in wanted for j in (i - offset, i, i + offset)}
+    frames = {}
     capture = cv2.VideoCapture(str(video))
     try:
         for index in range(max(needed) + 1):
@@ -81,22 +82,33 @@ def _streaks(video: Path, info, gaps, offset: int) -> dict[int, list[tuple[np.nd
                 frames[index] = frame
             middle = index - offset
             if middle in wanted and all(j in frames for j in (middle - offset, middle, index)):
-                found[middle] = _frame_streaks(frames[middle - offset], frames[middle],
-                                               frames[index], kernel, scale)
+                yield middle, (frames[middle - offset], frames[middle], frames[index])
             for old in [j for j in frames if j < index - 2 * offset]:
                 del frames[old]
     finally:
         capture.release()
-    return found
 
 
-def _frame_streaks(before, frame, after, kernel, scale: float):
+def _streaks(video: Path, info, gaps, offset: int) -> dict[int, list[tuple[np.ndarray, np.ndarray, float]]]:
+    """Per frame: the club end, the head center and the clutter of every moving streak."""
+    wanted = {i for left, right in gaps for i in range(left + 1, right)}
+    scale = min(info.width, info.height) / 1080
+    kernel = _track_kernel(scale)
+    return {index: _frame_streaks(*frames, kernel, scale)
+            for index, frames in _read_around(video, wanted, offset)}
+
+
+def _changes(before, frame, after, kernel, threshold: int = THRESHOLD):
     # Different from both sides: the club is only here in this frame.
     change = cv2.min(cv2.absdiff(frame, before), cv2.absdiff(frame, after))
     channels = cv2.split(change)
     change = cv2.max(cv2.max(channels[0], channels[1]), channels[2])
-    mask = cv2.threshold(change, THRESHOLD, 255, cv2.THRESH_BINARY)[1]
-    solid = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    mask = cv2.threshold(change, threshold, 255, cv2.THRESH_BINARY)[1]
+    return mask, cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+
+
+def _frame_streaks(before, frame, after, kernel, scale: float):
+    mask, solid = _changes(before, frame, after, kernel)
     ys, xs = np.nonzero(solid)
     if not len(xs):
         return []

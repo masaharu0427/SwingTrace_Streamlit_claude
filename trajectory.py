@@ -151,7 +151,9 @@ def find_occlusion_end(path: list[Sample], impact: int, split: int, fps: float,
     visible = sorted(i for i in direct if not path[i].suspect or i - 1 in direct or i + 1 in direct)
     gap_size = max(3, round(fps * 0.10))
     earliest = max(split + 1, impact - round(fps * 0.08))
-    latest = impact + round(fps * 0.45)
+    # The blurred head is followed until it is hidden, about half a second after impact in a
+    # smooth swing (follow.py; IMG_3661: 266).
+    latest = impact + round(fps * 0.65)
     for left, right in zip(visible, [*visible[1:], len(path)]):
         first_hidden = left + 1
         # Hidden while still high: the head is passing behind the player on the way down.
@@ -159,6 +161,24 @@ def find_occlusion_end(path: list[Sample], impact: int, split: int, fps: float,
                 and path[left].point[1] >= lowest):
             return left
     return None
+
+
+def first_out(path: list[Sample], left: int, end: int) -> int | None:
+    """Where the club is seen again after it went behind the player."""
+    # The far side of the gap is the next direct head position, matching find_occlusion_end:
+    # a shaft estimate right after the last visible head (e.g. at impact) is not the far side.
+    right = next((i for i in range(left + 1, end + 1)
+                  if path[i].point is not None and path[i].source in ("head", "manual")), None)
+    if right is None:
+        right = next((i for i in range(left + 1, end + 1) if path[i].point is not None), None)
+    if right is None:
+        return None
+    # The shaft can come out from behind the player some frames before the head is detected;
+    # the line follows it from there (Video_2025-04-14: 170-177, up to 100 px late).
+    out = right
+    while out - 1 > left and path[out - 1].point is not None:
+        out -= 1
+    return out if out - left > 3 and right - out >= 3 else right
 
 
 def render_trajectory(path: list[Sample], fps: float, width: int, height: int, end: int,
@@ -177,20 +197,7 @@ def _render(path: list[Sample], fps: float, width: int, height: int, end: int,
     if occlusion_end is None or not 0 <= occlusion_end < end:
         return smooth_path(path, fps, width, height, end, address=address)
     left = occlusion_end
-    # The far side of the gap is the next direct head position, matching find_occlusion_end:
-    # a shaft estimate right after the last visible head (e.g. at impact) is not the far side.
-    right = next((i for i in range(left + 1, end + 1)
-                  if path[i].point is not None and path[i].source in ("head", "manual")), None)
-    if right is None:
-        right = next((i for i in range(left + 1, end + 1) if path[i].point is not None), None)
-    if right is not None:
-        # The shaft can come out from behind the player some frames before the head is detected;
-        # the line follows it from there (Video_2025-04-14: 170-177, up to 100 px late).
-        out = right
-        while out - 1 > left and path[out - 1].point is not None:
-            out -= 1
-        if out - left > 3 and right - out >= 3:
-            right = out
+    right = first_out(path, left, end)
     if right is None or right == left + 1 or path[left].point is None:
         return smooth_path(path, fps, width, height, end, address=address)
     if all(sample.source == "shaft" for sample in path[left + 1:right]):
@@ -478,18 +485,21 @@ def hidden_range(path: list[Sample], downswing_end: int, fps: float) -> tuple[in
 
     Neither the head nor the shaft was detected there; the line is an estimate from both sides.
     """
+    unseen = ("missing", "interpolated")
+    longest = None  # Before it a few single frames can be missed while the club is in view.
     index = downswing_end + 1
     while index < len(path) and index <= downswing_end + round(0.6 * fps):
-        if path[index].source != "missing":
+        if path[index].source not in unseen:
             index += 1
             continue
         last = index
-        while last + 1 < len(path) and path[last + 1].source == "missing":
+        while last + 1 < len(path) and path[last + 1].source in unseen:
             last += 1
-        if last + 1 < len(path) and last - index + 1 >= 3:
-            return index, last
+        if (last + 1 < len(path) and last - index + 1 >= 3
+                and (longest is None or last - index > longest[1] - longest[0])):
+            longest = index, last
         index = last + 1
-    return None
+    return longest
 
 
 def dashed(curves: dict[int, np.ndarray], first: int, last: int, dash: float,
