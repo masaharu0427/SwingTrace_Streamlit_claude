@@ -594,29 +594,59 @@ def _drop_background_shafts(detections: list[Detection], diagonal: float) -> lis
     (MIYU_AID: the line jumped to a pipe at 208-212 and 251-277). A club box always has the
     head at one of its ends, so a place that had a box in several frames whose head was
     clearly seen elsewhere is not the club, in any frame.
+
+    A pipe can also be taken for the club just while the head is not detected
+    (Video_2025-04-14: 56-69 and 158-172, with the head seen elsewhere only at 70 and 71).
+    Then a box that stays there in many frames without a head at it counts as well.
     """
     near, same = 0.06 * diagonal, 0.015 * diagonal
-    evidence: list[list] = []  # [box, number of frames]
+
+    def head_near(point: Point, box: Box) -> bool:
+        return min(distance(point, _box_corner(box, (h, v))) for h in (0, 1) for v in (0, 1)) <= near
+
+    def alike(a: Box, b: Box, limit: float) -> bool:
+        return distance(a[:2], b[:2]) <= limit and distance(a[2:], b[2:]) <= limit
+
+    evidence: list[list] = []  # [box, frames with the head elsewhere]
     for detection in detections:
         if detection.head is None or detection.confidence < 0.5:
             continue
         for box in detection.shafts:
-            if min(distance(detection.head, _box_corner(box, (h, v)))
-                   for h in (0, 1) for v in (0, 1)) <= near:
+            if head_near(detection.head, box):
                 continue
             for entry in evidence:
-                if distance(entry[0][:2], box[:2]) <= same and distance(entry[0][2:], box[2:]) <= same:
+                if alike(entry[0], box, same):
                     entry[1] += 1
                     break
             else:
                 evidence.append([box, 1])
-    background = [box for box, count in evidence if count >= 5]
+
+    def without_head(place: Box) -> int:
+        return sum(any(alike(place, box, 1.5 * same) and not any(
+            score >= STRONG_HEAD and head_near(point, box) for point, score in detection.heads)
+            for box in detection.shafts) for detection in detections)
+
+    background = [box for box, count in evidence
+                  if count >= 5 or (count >= 2 and without_head(box) >= 10)]
     if not background:
         return detections
 
+    def covered(box: Box) -> bool:
+        """The same pipe, partly hidden behind the hands: one end stays, the other is on it."""
+        for other in background:
+            a, b = np.asarray(other[:2], dtype=float), np.asarray(other[2:], dtype=float)
+            length = np.linalg.norm(b - a)
+            for fixed, moved in ((box[2:], box[:2]), (box[:2], box[2:])):
+                end = other[2:] if fixed == box[2:] else other[:2]
+                along = float((np.asarray(moved) - a) @ (b - a)) / length ** 2
+                beside = np.linalg.norm(a + along * (b - a) - moved)
+                if (distance(fixed, end) <= same and 0 <= along <= 1 and beside <= 0.4 * same
+                        and distance(box[:2], box[2:]) >= 0.6 * length):
+                    return True
+        return False
+
     def is_background(box: Box) -> bool:
-        return any(distance(other[:2], box[:2]) <= 1.5 * same and distance(other[2:], box[2:]) <= 1.5 * same
-                   for other in background)
+        return any(alike(other, box, 1.5 * same) for other in background) or covered(box)
 
     result = []
     for detection in detections:

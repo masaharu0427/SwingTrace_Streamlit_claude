@@ -183,6 +183,14 @@ def _render(path: list[Sample], fps: float, width: int, height: int, end: int,
                   if path[i].point is not None and path[i].source in ("head", "manual")), None)
     if right is None:
         right = next((i for i in range(left + 1, end + 1) if path[i].point is not None), None)
+    if right is not None:
+        # The shaft can come out from behind the player some frames before the head is detected;
+        # the line follows it from there (Video_2025-04-14: 170-177, up to 100 px late).
+        out = right
+        while out - 1 > left and path[out - 1].point is not None:
+            out -= 1
+        if out - left > 3 and right - out >= 3:
+            right = out
     if right is None or right == left + 1 or path[left].point is None:
         return smooth_path(path, fps, width, height, end, address=address)
     if all(sample.source == "shaft" for sample in path[left + 1:right]):

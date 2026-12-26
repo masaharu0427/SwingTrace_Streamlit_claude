@@ -19,9 +19,9 @@ DATA = Path(__file__).with_name("data")
 INFO = VideoInfo(30.0, 720, 960, 310)
 
 
-def detections():
+def detections(name="miyu_aid_detections.csv"):
     result = []
-    for row in (DATA / "miyu_aid_detections.csv").read_text().splitlines()[1:]:
+    for row in (DATA / name).read_text().splitlines()[1:]:
         _, hx, hy, confidence, tx, ty, heads, shafts = row.split(",")
         hits = [hit.split(":") for hit in heads.split()]
         result.append(Detection(

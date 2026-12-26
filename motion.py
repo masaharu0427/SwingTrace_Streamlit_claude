@@ -38,7 +38,13 @@ def fill_blurred_heads(video: Path, info, detections: list[Detection]) -> list[D
         if detection.shaft_tip is not None}
     result = list(detections)
     for left, right in gaps:
-        for index, point in _track(path, streaks, tips, left, right, info).items():
+        found = _track(path, streaks, tips, left, right, info)
+        for index in (left, right) if found else ():
+            # A faint head was accepted beside an empty gap. Once the gap is filled, the nearest
+            # positions reach across it and it was turned down (Video_2025-04-14: 147).
+            if detections[index].confidence < STRONG_HEAD:
+                found[index] = path[index].point
+        for index, point in found.items():
             path[index] = Sample(point, "head", True)  # Gives the next gap its speed.
             result[index] = replace(detections[index], head=point, confidence=CONFIDENCE,
                                     heads=detections[index].heads + ((point, CONFIDENCE),))
@@ -142,9 +148,10 @@ def _track(path, streaks, tips, left: int, right: int, info) -> dict[int, tuple[
         # Without a second detection the speed is unknown, and it is high near impact.
         velocity = last - earlier.point if known else np.zeros(2)
         reach = (0.04 if known else 0.075) * diagonal
-        repeated = False
+        repeated, gain = False, np.zeros(2)
         for index in range(start + step, stop, step):
-            expected = last + velocity
+            # Halfway down the head still speeds up from frame to frame (Video_2025-04-14: 150).
+            expected = last + velocity + 0.5 * gain
             candidates = [(np.linalg.norm(center - expected), end, center)
                           for end, center, clutter in streaks.get(index, [])
                           if clutter <= MAX_CLUTTER]
@@ -161,6 +168,9 @@ def _track(path, streaks, tips, left: int, right: int, info) -> dict[int, tuple[
             if previous > 0.04 * diagonal and step_length < 0.3 * previous and not same:
                 break  # The head does not stop from one frame to the next: this is the player.
             if not same:
+                gain = center - last - velocity
+                if step == -1 or not previous or step_length < previous:
+                    gain = np.zeros(2)
                 velocity = center - last
             repeated, last = same, center
             # Cut off by the image edge: the head itself is outside.
@@ -174,6 +184,25 @@ def _track(path, streaks, tips, left: int, right: int, info) -> dict[int, tuple[
     return _join(path[left].point, path[right].point, left, right, *sides, diagonal)
 
 
+def _roughness(track) -> float:
+    """The largest change of speed from one position to the next.
+
+    The head speeds up, and either end of a long streak can be found, so a change along the
+    way counts less than one to the side: that is a leg or a sleeve (Video_2025-04-14: 151).
+    """
+    speeds = [(q - p) / (b - a) for (a, p), (b, q) in zip(track, track[1:])]
+    if len(speeds) == 1:
+        return float(np.linalg.norm(speeds[0]))
+    worst = 0.0
+    for before, after in zip(speeds, speeds[1:]):
+        way = before + after
+        way = way / max(np.linalg.norm(way), 1e-6)
+        change = after - before
+        along = float(change @ way)
+        worst = max(worst, float(np.hypot(along / 3, np.linalg.norm(change - along * way))))
+    return worst
+
+
 def _join(start, stop, left: int, right: int, forward: dict, backward: dict,
           diagonal: float) -> dict[int, tuple[int, int]]:
     """Use the forward track up to one frame and the backward track from a later one.
@@ -181,7 +210,7 @@ def _join(start, stop, left: int, right: int, forward: dict, backward: dict,
     One of them may have gone over to the player's legs or hands behind the point where the
     club passes the body. Dropping every frame where they disagree also lost the correct ones
     (Golf_FaceOn_RH_1797507544125: 188-190), so the change is made where the head keeps its
-    speed and direction best.
+    speed and direction best all the way.
     """
     ahead = [(left, np.asarray(start, dtype=float)), *sorted(forward.items())]
     behind = [*sorted(backward.items()), (right, np.asarray(stop, dtype=float))]
@@ -191,13 +220,7 @@ def _join(start, stop, left: int, right: int, forward: dict, backward: dict,
             (a, p), (b, q) = ahead[m - 1], behind[n]
             if b <= a:
                 continue
-            speeds = []
-            if m > 1:
-                speeds.append((p - ahead[m - 2][1]) / (a - ahead[m - 2][0]))
-            if n + 1 < len(behind):
-                speeds.append((behind[n + 1][1] - q) / (behind[n + 1][0] - b))
-            jump = (q - p) / (b - a)
-            change = np.linalg.norm(jump - np.mean(speeds, axis=0)) if speeds else np.linalg.norm(jump)
+            change = _roughness(ahead[:m] + behind[n:])
             frames = {i for i, _ in ahead[1:m]} | {i for i, _ in behind[n:-1]}
             unused = len(set(forward) | set(backward)) - len(frames)
             cost = change + 0.03 * diagonal * unused
