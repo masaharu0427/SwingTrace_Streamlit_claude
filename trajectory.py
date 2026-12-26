@@ -19,6 +19,7 @@ class Timing:
     end: int
     occlusion_found: bool
     top: int | None = None
+    impact: int | None = None  # About where the head is back at the ball; see lowest_frame.
 
 
 def estimate_timing(path: list[Sample], fps: float, height: int, width: int | None = None) -> Timing:
@@ -48,10 +49,24 @@ def estimate_timing(path: list[Sample], fps: float, height: int, width: int | No
             continue
         split = first + find_turnaround(x / width, y / height, int(top), impact, lift / height, fps)
         near_impact = np.flatnonzero(y[impact:] >= y[top] + 0.90 * lift)
-        impact_frame = first + impact + (int(near_impact[0]) if len(near_impact) else 0)
+        impact_frame = int(first + impact + (near_impact[0] if len(near_impact) else 0))
         end = find_occlusion_end(path, impact_frame, split, fps, lowest=y[top] + 0.60 * lift)
-        return Timing(split, end if end is not None else fallback.end, end is not None, first + int(top))
+        return Timing(split, end if end is not None else fallback.end, end is not None, first + int(top),
+                      impact_frame)
     return fallback
+
+
+def lowest_frame(path: list[Sample], impact: int | None, split: int | None, fps: float) -> int | None:
+    """Frame where the drawn line reaches the ball: its lowest point around the impact.
+
+    The follow-through color starts there, so the color changes where the line turns up again.
+    """
+    if impact is None or split is None:
+        return None
+    first = max(split + 1, impact - round(0.10 * fps))
+    frames = [i for i in range(first, min(len(path), impact + round(0.25 * fps) + 1))
+              if path[i].point is not None]
+    return max(frames, key=lambda i: path[i].point[1], default=None)
 
 
 def _above_picture(path: list[Sample], valid: np.ndarray, top: int, height: int) -> bool:
