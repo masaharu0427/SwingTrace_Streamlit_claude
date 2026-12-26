@@ -197,6 +197,7 @@ def estimate_path(
 
     diagonal = float(np.hypot(width, height))
     detections = _drop_background_shafts(detections, diagonal)
+    detections = _drop_resting_shafts(detections, fps, diagonal)
     detections = _drop_merged_shafts(_fix_swapped_tips(detections, diagonal), diagonal)
     detections = _keep_head_at_shaft(detections, fps, diagonal)
     path = [Sample(clip(d.head), "head", d.confidence < 0.5)
@@ -584,6 +585,40 @@ def _keep_head_at_shaft(detections: list[Detection], fps: float, diagonal: float
                 head = point
         if distance(head, tip) <= near:
             offset, seen = (head[0] - tip[0], head[1] - tip[1]), index
+    return result
+
+
+def _drop_resting_shafts(detections: list[Detection], fps: float, diagonal: float) -> list[Detection]:
+    """Drop shaft boxes that rest for some frames while the head passes by.
+
+    The belt of the player was taken for the club in the four frames whose head was missed, and
+    bent the backswing (Video_2025-04-08: 53-56). Between the heads found before and after, the
+    club goes on moving; a box that stays where it is cannot be the club.
+    """
+    heads = [i for i, d in enumerate(detections) if d.head is not None and d.confidence >= STRONG_HEAD]
+    longest = max(4, round(0.3 * fps))
+    result = list(detections)
+    for left, right in zip(heads, heads[1:]):
+        if not 4 <= right - left <= longest:
+            continue
+        speed = distance(detections[left].head, detections[right].head) / (right - left)
+        if speed * fps / 30 < 0.012 * diagonal:
+            continue
+        for box in detections[left + 1].shafts + detections[left + 2].shafts:
+            resting = {}
+            for i in range(left + 1, right):
+                same = [other for other in detections[i].shafts
+                        if max(distance(box[:2], other[:2]), distance(box[2:], other[2:])) <= 0.012 * diagonal]
+                if same:
+                    resting[i] = same
+            if len(resting) < 3 or max(resting) - min(resting) < 0.024 * diagonal / speed:
+                continue
+            for i, same in resting.items():
+                shafts = tuple(other for other in result[i].shafts if other not in same)
+                tip = result[i].shaft_tip
+                on_box = tip is not None and any(
+                    distance(tip, _box_corner(other, (h, v))) <= 1 for other in same for h in (0, 1) for v in (0, 1))
+                result[i] = replace(result[i], shafts=shafts, shaft_tip=None if on_box else tip)
     return result
 
 
